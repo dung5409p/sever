@@ -1,0 +1,13 @@
+data/
+.env
+node_modules/
+*.log
+.DS_Store
+tools/bin/
+tools/work/
+tools/.venv/
+Nguyen_Trai_danh_muc_tu_lieu/
+target/
+__pycache__/
+*.pyc
+

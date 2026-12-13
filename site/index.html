@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="vi">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#172f2a">
+<title>THPT NGUYỄN TRÃI Online</title>
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" type="image/svg+xml" href="/school-logo.svg">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/onboarding.css">
+<link rel="stylesheet" href="/campus-ui.css">
+<link rel="stylesheet" href="/profiles.css">
+<body class="campus-game">
+<header class="top">
+  <div class="brand"><img class="brand-logo" width="52" height="46" src="/school-logo.svg" alt="">
+    <h1><img class="wordmark" src="/wordmark.svg" alt="THPT NGUYỄN TRÃI"><span>Online</span></h1>
+  </div>
+  <span class="status" id="status">Đang mở cổng…</span>
+  <nav class="profile-tools" aria-label="Tài khoản">
+    <button class="outline" id="open-profile" type="button" hidden>Hồ sơ</button>
+    <button class="outline" id="open-friends" type="button" hidden>Bạn bè</button>
+    <details class="tools-menu"><summary>Menu</summary><div>
+      <button class="outline" id="my-card" type="button" hidden>Thẻ học sinh</button>
+      <button class="outline" id="open-admin" type="button" hidden>Quản trị trường</button>
+      <button class="outline" id="share" type="button">Chép link mời</button>
+      <button class="outline" id="install-game" type="button" hidden>Cài game</button>
+    </div></details>
+  </nav>
+</header>
+<p id="campus-notice" role="status" hidden></p>
+<main class="campus-layout">
+  <section class="stage" id="stage" aria-label="Khuôn viên THPT Nguyễn Trãi 3D">
+    <div id="scene"></div>
+    <div class="scene-top">
+      <div class="top-left-badges"><span id="area">Sân chính · THPT Nguyễn Trãi</span><span id="clock-badge"><b id="clock-time"></b><span id="clock-detail">Giờ thực</span></span></div>
+      <div class="scene-tools">
+    <details class="destinations"><summary>Đi tới</summary><div class="spots">
+      <button data-spot="gate">Cổng</button>
+      <button data-spot="yard">Sân chính</button>
+      <button data-spot="memorial">Tượng đài</button>
+      <button data-spot="stage">Sân khấu</button>
+      <button data-spot="stairs">Cầu thang</button>
+      <button id="go-food" aria-expanded="false" aria-controls="menu">Căng tin</button>
+      <button id="go-table">Bàn ăn</button>
+      <button id="go-mail" hidden>Hộp thư</button>
+      <button data-spot="parking">Lán xe</button>
+      <button data-spot="field">Bóng đá</button>
+      <button data-spot="badminton">Cầu lông</button>
+      <button data-spot="volleyball">Bóng chuyền</button>
+      <button data-spot="basketball">Bóng rổ</button>
+      <button id="eye">Góc nhìn thứ nhất</button>
+      <button id="sit">Ngồi ghế</button>
+      <div id="menu" hidden></div>
+    </div>
+    </details>
+      <details class="graphics-menu"><summary aria-label="Cài đặt hình ảnh và camera">Cài đặt</summary><div class="top-right-tools">
+        <button class="outline" id="time-mode" type="button">Giờ thực</button>
+        <button class="outline" id="weather-mode" type="button">Thời tiết: Quang</button>
+        <button class="outline" id="quality" type="button">Đồ họa: Cao</button>
+        <button class="outline" id="shader" type="button" aria-pressed="true">Shader: Bật</button>
+        <button class="outline" id="audio-toggle" type="button" aria-pressed="true">Âm thanh: Bật</button>
+        <button class="outline" id="splat-mode" type="button">3DGS: Kết hợp</button>
+        <button class="outline" id="rotate" type="button">Xoay góc nhìn</button>
+      </div></details>
+      </div>
+    </div>
+    <section class="tray">
+      <div><h2>Túi vật phẩm</h2><div id="inventory"></div><p id="tray-text">Mua đồ tại Căng tin phía sau dãy nhà chính.</p></div>
+      <button id="eat" class="outline" disabled>Ăn</button>
+    </section>
+    <div class="touch-controls" aria-label="Điều khiển cảm ứng"><div class="dpad">
+<button data-key="KeyW" aria-label="Đi lên">▲</button><button data-key="KeyA" aria-label="Sang trái">◀</button>
+<button data-key="KeyS" aria-label="Đi xuống">▼</button><button data-key="KeyD" aria-label="Sang phải">▶</button></div>
+<div class="touch-actions"><button id="touch-jump">Nhảy</button><button data-key="ShiftLeft">Chạy</button></div></div>
+    <button id="open-emotes" type="button" aria-expanded="false" aria-controls="emote-menu" hidden>Emote <kbd>G</kbd></button>
+    <section id="emote-menu" class="emote-popover" aria-labelledby="emote-title" hidden>
+      <div class="emote-bar">
+        <h2 id="emote-title">Biểu cảm</h2>
+        <button type="button" id="emote-close" aria-label="Đóng biểu cảm">×</button>
+      </div>
+      <div class="emote-actions">
+        <button type="button" data-emote="wave" aria-keyshortcuts="1"><span aria-hidden="true">👋</span><strong>Vẫy tay</strong><kbd>1</kbd></button>
+        <button type="button" data-emote="dance" aria-keyshortcuts="2"><span aria-hidden="true">♫</span><strong>Nhảy múa</strong><kbd>2</kbd></button>
+        <button type="button" data-emote="meditate" aria-keyshortcuts="3"><span aria-hidden="true">✦</span><strong>Ngồi thiền</strong><kbd>3</kbd></button>
+      </div>
+      <button type="button" id="emote-stop">Dừng biểu cảm</button>
+    </section>
+    <div id="sport-hud" hidden><strong id="sport-score"></strong><small id="sport-tip"></small><div id="shot-meter" hidden><i></i><b></b></div></div>
+    <button id="action" hidden>Tương tác</button>
+    <div class="scene-bottom">
+      <div id="hint" role="status">WASD đi · Shift chạy · Space nhảy · E ngồi/tương tác</div>
+      
+    </div>
+    <div id="toast" role="status" hidden></div>
+  <aside class="social chat-dock" id="chat-dock" aria-label="Trò chuyện" hidden>
+    <button id="chat-toggle" type="button" aria-expanded="false" aria-controls="chat-content"><span id="chat-title">Chat trường</span><span id="online">0 online</span><span id="chat-chevron" aria-hidden="true">▴</span></button>
+    <div class="chat-content" id="chat-content" hidden>
+    <nav aria-label="Các khu trò chuyện" id="chat-tabs" hidden>
+      <button data-tab="chat" aria-pressed="true">Chat chung</button>
+      <button data-tab="mail" hidden aria-pressed="false">Confession</button>
+    </nav>
+    <section class="panel" id="chat">
+      <ul id="messages" class="feed" aria-label="Tin nhắn chung"><li class="empty">Chào một câu để mở chuyện.</li></ul>
+      <form id="chat-form" class="inline"><input name="text" maxlength="250" placeholder="Nhắn cho cả trường…" aria-label="Tin nhắn chung" required><button>Gửi</button></form>
+    </section>
+    <section class="panel" id="mail" hidden>
+      <div class="panel-title"><h2>Hộp thư bí mật</h2><span id="inbox-count"></span></div>
+      <div class="mail-tabs"><button data-mail="board" aria-pressed="true">Bảng confession</button><button data-mail="inbox" aria-pressed="false">Thư đến</button></div>
+      <ul id="letters" class="feed" aria-label="Thư bí mật"></ul>
+      <form id="letter-form">
+        <label for="recipient">Gửi đến</label>
+        <select id="recipient" name="recipient"><option value="">Bảng confession công khai</option></select>
+        <textarea name="text" maxlength="450" rows="2" placeholder="Điều m muốn kể…" aria-label="Nội dung thư" required></textarea>
+        <button>Gửi ẩn danh</button>
+      </form>
+    </section>
+    </div>
+  </aside>
+  </section>
+</main>
+<dialog id="activity" aria-labelledby="activity-title">
+  <h2 id="activity-title"></h2><div id="activity-body"></div>
+  <p id="activity-feedback" role="status"></p>
+  <button id="activity-close" type="button">Đóng</button>
+</dialog>
+<dialog id="join" aria-labelledby="entry-title">
+  <header class="entry-head">
+    <img class="brand-logo" width="48" height="44" src="/school-logo.svg" alt="">
+    <div><p class="entry-school">THPT Nguyễn Trãi</p><h2 id="entry-title" tabindex="-1" autofocus>Vào trường</h2></div>
+  </header>
+  <ol id="entry-progress" class="entry-progress" aria-label="Các bước vào trường" hidden>
+    <li>Đăng ký</li><li>Nhân vật</li><li>Thẻ học sinh</li>
+  </ol>
+  <section id="google-step" class="entry-step">
+    <p>Dùng tài khoản Google để tạo học sinh trong game hoặc vào tham quan.</p>
+    <a id="google-login" class="entry-link" href="/auth/google/student" hidden>Học sinh Nguyễn Trãi</a>
+    <a id="guest-login" class="entry-link secondary-link" href="/auth/google/guest" hidden>Khách ngoài trường</a>
+    <a class="entry-privacy" href="/privacy" target="_blank" rel="noopener">Quyền riêng tư</a>
+    <p id="login-note" role="status"></p>
+  </section>
+  <form id="student-form" class="entry-step" hidden>
+    <p>Tên, lớp và khóa do bạn chọn sẽ hiển thị trong game. Bạn có thể dùng biệt danh.</p>
+    <label>Tên hiển thị trên thẻ<input name="name" maxlength="180" minlength="2" autocomplete="nickname" required></label>
+    <div class="registration-row"><label>Khóa học<select name="entryYear" required><option value="">Chọn khóa</option></select></label>
+    <label>Lớp<input name="className" maxlength="16" autocapitalize="characters" placeholder="Ví dụ 11A1" required></label></div>
+    <button>Chọn diện mạo</button>
+  </form>
+  <form id="avatar-form" class="entry-step" hidden>
+    <div class="designer">
+      <div class="avatar-preview"><canvas id="avatar-preview" width="48" height="64" aria-label="Xem trước nhân vật pixel"></canvas><span>Xem trước</span></div>
+      <div class="avatar-options">
+        <label>Mẫu nhân vật<select name="gender"><option value="male">Nam</option><option value="female">Nữ</option></select></label>
+        <label>Đồng phục<select name="uniform"><option value="shirt">Sơ mi trắng</option><option value="jacket">Áo khoác mùa đông</option><option value="sport">Áo thể dục</option></select></label>
+        <label>Kiểu tóc<select name="hair"><option value="short">Tóc ngắn</option><option value="long">Tóc dài</option><option value="pony">Tóc buộc</option></select></label>
+        <label>Màu tóc<select name="hairColor"><option value="dark">Nâu đậm</option><option value="brown">Nâu</option><option value="black">Đen</option></select></label>
+        <label>Tông da<select name="skin"><option value="light">Sáng</option><option value="warm">Ấm</option><option value="deep">Nâu</option></select></label>
+      </div>
+    </div>
+    <div class="entry-actions"><button>Lưu nhân vật</button><button id="avatar-back" type="button" class="outline" hidden>Quay lại</button></div>
+  </form>
+  <section id="card-step" class="entry-step" hidden>
+    <p id="visitor-note" hidden>Bạn có thể tham quan, chơi thể thao và chat chung.</p>
+    <article class="student-card school-template" aria-label="Thẻ học sinh trong game">
+      <header><div>TRƯỜNG THPT<br><strong>NGUYỄN TRÃI</strong></div><img class="school-mark" src="/school-logo.svg" alt="Biểu trưng Nguyễn Trãi"></header>
+      <h3>THẺ HỌC SINH</h3>
+      <div class="card-info">
+        <canvas id="card-avatar" width="48" height="64" aria-label="Ảnh nhân vật"></canvas>
+        <dl><dt>Họ và tên</dt><dd id="card-name"></dd><dt>Lớp</dt><dd id="card-class"></dd><dt class="cohort-label">KHÓA :</dt><dd id="card-cohort"></dd></dl>
+      </div>
+    </article>
+    <div class="card-meta" id="card-meta"><span id="card-year"></span></div>
+    <form id="enter-form">
+      <label id="guest-name">Biệt danh trong trường<input id="room-name" name="name" minlength="2" maxlength="96" placeholder="Biệt danh trong game" required></label>
+      <button>Vào trường</button>
+    </form>
+    <button id="edit-avatar" type="button" class="outline">Đổi nhân vật</button>
+    <button id="close-card" type="button" class="outline" hidden>Đóng thẻ</button>
+  </section>
+  <p id="join-error" role="alert"></p>
+  <button id="log-out" type="button" class="outline" hidden>Đăng xuất</button>
+</dialog>
+<dialog id="profile-dialog" aria-labelledby="profile-title">
+  <div id="profile-cover" class="profile-cover" aria-hidden="true" hidden></div>
+  <div class="profile-heading"><h2 id="profile-title">Hồ sơ người chơi</h2><button type="button" id="profile-close">Đóng</button></div>
+  <nav class="profile-tabs" aria-label="Hồ sơ và bạn bè">
+    <button id="profile-tab" type="button" aria-pressed="true">Hồ sơ của tôi</button>
+    <button id="friends-tab" type="button" aria-pressed="false">Bạn bè</button>
+  </nav>
+  <div id="profile-content"></div>
+  <div id="friends-content" hidden>
+    <form id="friend-search"><label>ID kết bạn<input id="friend-id" placeholder="Nhập ID 10 chữ số" inputmode="numeric" pattern="[0-9]{10}" maxlength="10" required autocomplete="off" autocapitalize="none" spellcheck="false"></label><button type="submit">Tìm</button></form>
+    <div id="friends-results"></div>
+  </div>
+  <p id="profile-feedback" role="status"></p>
+</dialog>
+<script defer src="/pwa.js"></script>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

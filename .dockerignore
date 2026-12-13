@@ -1,0 +1,9 @@
+data
+.env
+.git
+test
+*.md
+node_modules
+Nguyen_Trai_danh_muc_tu_lieu
+tools
+target

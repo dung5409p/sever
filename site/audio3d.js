@@ -1,0 +1,770 @@
+// =============================================================================
+// THPT NGUYEN TRAI 3D - PROCEDURAL WEB AUDIO ENGINE (Zero External Assets)
+// Synthesizes subtle, natural Vietnamese campus ambience & interactive foley:
+//   - Distance-triggered footsteps by surface (tile, grass, indoor, stairs)
+//   - Soft bicycle rolling/pedaling hum + wheelie whoosh
+//   - Adaptive ambient bed: day breeze + soft birdsong, rain + distant rumble,
+//     night crickets, spatial fountain water splash at (0, 0, 11.8)
+//   - Auto-unlocks cleanly on first pointerdown / keydown / touchstart
+// =============================================================================
+
+const FOUNTAIN_X = 0;
+const FOUNTAIN_Y = 0;
+const FOUNTAIN_Z = 11.8;
+
+function makeNoiseBuffer(ctx, seconds, kind) {
+  const sr = ctx.sampleRate;
+  const len = Math.max(1, Math.floor(sr * seconds));
+  const buf = ctx.createBuffer(2, len, sr);
+  for (let ch = 0; ch < 2; ch++) {
+    const out = buf.getChannelData(ch);
+    if (kind === 'white') {
+      for (let i = 0; i < len; i++) {
+        out[i] = Math.random() * 2 - 1;
+      }
+    } else if (kind === 'pink') {
+      // Paul Kellet pink noise filter
+      let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+      for (let i = 0; i < len; i++) {
+        const w = Math.random() * 2 - 1;
+        b0 = 0.99886 * b0 + w * 0.0555179;
+        b1 = 0.99332 * b1 + w * 0.0750759;
+        b2 = 0.96900 * b2 + w * 0.1538520;
+        b3 = 0.86650 * b3 + w * 0.3104856;
+        b4 = 0.55000 * b4 + w * 0.5329522;
+        b5 = -0.7616 * b5 - w * 0.0168980;
+        out[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.11;
+        b6 = w * 0.115926;
+      }
+    } else {
+      // Brown / red noise (soft deep rumble & wind body)
+      let last = 0;
+      for (let i = 0; i < len; i++) {
+        const w = Math.random() * 2 - 1;
+        last = (last + 0.022 * w) / 1.022;
+        out[i] = Math.max(-1, Math.min(1, last * 3.4));
+      }
+    }
+    // Gentle crossfade at loop seam (first/last 256 samples) to prevent loop click
+    const fade = Math.min(256, Math.floor(len * 0.1));
+    for (let i = 0; i < fade; i++) {
+      const k = i / fade;
+      const tailIdx = len - fade + i;
+      out[tailIdx] = out[tailIdx] * (1 - k) + out[i] * k;
+    }
+  }
+  return buf;
+}
+
+export function createCampusAudio() {
+  const AudioCtx = (typeof window !== 'undefined')
+    ? (window.AudioContext || window.webkitAudioContext)
+    : null;
+
+  let ctx = null;
+  let unlocked = false;
+  let muted = false;
+  let tabHidden = (typeof document !== 'undefined') ? document.hidden : false;
+  let disposed = false;
+
+  // Persistent graph nodes (created lazily upon first user gesture)
+  let masterGain = null;
+  let whiteBuf = null;
+  let pinkBuf = null;
+  let brownBuf = null;
+
+  // Continuous ambient bed gain/filter targets
+  let breezeGain = null;
+  let breezeFilter = null;
+  let rainPatterGain = null;
+  let rainBodyGain = null;
+  let cricketGain = null;
+  let fountainGain = null;
+  let fountainPanner = null;
+  let bikeGain = null;
+  let bikeFilter = null;
+
+  // State tracking across frames
+  let stepAccum = 0;
+  let stepSide = 1;
+  let pedalAccum = 0;
+  let prevWheelie = false;
+  let prevGrounded = true;
+  let lastSurface = 'tile';
+  let birdTimer = 4.0 + Math.random() * 6.0;
+  let rumbleTimer = 12.0 + Math.random() * 14.0;
+  let clockT = 0;
+
+  const MASTER_LEVEL = 0.52;
+
+  function applyMasterLevel(immediate = false) {
+    if (!ctx || !masterGain) return;
+    const target = (muted || tabHidden) ? 0.0 : MASTER_LEVEL;
+    const now = ctx.currentTime;
+    if (immediate) {
+      masterGain.gain.setValueAtTime(target, now);
+    } else {
+      masterGain.gain.setTargetAtTime(target, now, 0.08);
+    }
+  }
+
+  function createLoopSource(buffer, offset = 0) {
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.loop = true;
+    src.start(0, offset % buffer.duration);
+    return src;
+  }
+
+  function initGraph() {
+    if (ctx || !AudioCtx || disposed) return;
+    try {
+      ctx = new AudioCtx();
+    } catch {
+      ctx = null;
+      return;
+    }
+
+    // Soft limiter -> masterGain -> destination (never clips!)
+    const limiter = ctx.createDynamicsCompressor();
+    limiter.threshold.value = -14;
+    limiter.knee.value = 18;
+    limiter.ratio.value = 4;
+    limiter.attack.value = 0.008;
+    limiter.release.value = 0.18;
+
+    masterGain = ctx.createGain();
+    masterGain.gain.value = 0.0;
+    limiter.connect(masterGain);
+    masterGain.connect(ctx.destination);
+
+    // Pre-generate 3-second seamless noise buffers once
+    whiteBuf = makeNoiseBuffer(ctx, 3.0, 'white');
+    pinkBuf = makeNoiseBuffer(ctx, 3.5, 'pink');
+    brownBuf = makeNoiseBuffer(ctx, 4.0, 'brown');
+
+    // 1. Light daytime breeze (pink noise through slow-drifting bandpass)
+    const breezeSrc = createLoopSource(pinkBuf, 0.2);
+    breezeFilter = ctx.createBiquadFilter();
+    breezeFilter.type = 'bandpass';
+    breezeFilter.frequency.value = 340;
+    breezeFilter.Q.value = 0.65;
+    breezeGain = ctx.createGain();
+    breezeGain.gain.value = 0.0;
+    breezeSrc.connect(breezeFilter).connect(breezeGain).connect(limiter);
+
+    // 2. Soft rain bed (patter + low warm body)
+    const rainPatterSrc = createLoopSource(pinkBuf, 1.3);
+    const rainHP = ctx.createBiquadFilter();
+    rainHP.type = 'highpass';
+    rainHP.frequency.value = 900;
+    const rainLP = ctx.createBiquadFilter();
+    rainLP.type = 'lowpass';
+    rainLP.frequency.value = 4800;
+    rainPatterGain = ctx.createGain();
+    rainPatterGain.gain.value = 0.0;
+    rainPatterSrc.connect(rainHP).connect(rainLP).connect(rainPatterGain).connect(limiter);
+
+    const rainBodySrc = createLoopSource(brownBuf, 0.7);
+    const rainBodyLP = ctx.createBiquadFilter();
+    rainBodyLP.type = 'lowpass';
+    rainBodyLP.frequency.value = 320;
+    rainBodyGain = ctx.createGain();
+    rainBodyGain.gain.value = 0.0;
+    rainBodySrc.connect(rainBodyLP).connect(rainBodyGain).connect(limiter);
+
+    // 3. Night crickets (soft dual-tone harmonic pulse chorus)
+    const crkOsc1 = ctx.createOscillator();
+    crkOsc1.type = 'sine';
+    crkOsc1.frequency.value = 4120;
+    const crkOsc2 = ctx.createOscillator();
+    crkOsc2.type = 'sine';
+    crkOsc2.frequency.value = 4345;
+
+    const crkPulseLFO = ctx.createOscillator();
+    crkPulseLFO.type = 'sine';
+    crkPulseLFO.frequency.value = 14.5;
+    const crkPulseDepth = ctx.createGain();
+    crkPulseDepth.gain.value = 0.45;
+    const crkPulseGate = ctx.createGain();
+    crkPulseGate.gain.value = 0.5;
+    crkPulseLFO.connect(crkPulseDepth).connect(crkPulseGate.gain);
+
+    const crkSwellLFO = ctx.createOscillator();
+    crkSwellLFO.type = 'sine';
+    crkSwellLFO.frequency.value = 0.38;
+    const crkSwellDepth = ctx.createGain();
+    crkSwellDepth.gain.value = 0.45;
+    const crkSwellGate = ctx.createGain();
+    crkSwellGate.gain.value = 0.52;
+    crkSwellLFO.connect(crkSwellDepth).connect(crkSwellGate.gain);
+
+    const crkBP = ctx.createBiquadFilter();
+    crkBP.type = 'bandpass';
+    crkBP.frequency.value = 4230;
+    crkBP.Q.value = 2.5;
+
+    cricketGain = ctx.createGain();
+    cricketGain.gain.value = 0.0;
+
+    crkOsc1.connect(crkPulseGate);
+    crkOsc2.connect(crkPulseGate);
+    crkPulseGate.connect(crkSwellGate).connect(crkBP).connect(cricketGain).connect(limiter);
+
+    crkOsc1.start();
+    crkOsc2.start();
+    crkPulseLFO.start();
+    crkSwellLFO.start();
+
+    // 4. Spatial fountain water splash at Thap Tri Thuc (0, 0, 11.8)
+    const fntSrc = createLoopSource(pinkBuf, 2.1);
+    const fntBP = ctx.createBiquadFilter();
+    fntBP.type = 'bandpass';
+    fntBP.frequency.value = 1650;
+    fntBP.Q.value = 0.55;
+
+    const fntLFO = ctx.createOscillator();
+    fntLFO.type = 'sine';
+    fntLFO.frequency.value = 0.85;
+    const fntMod = ctx.createGain();
+    fntMod.gain.value = 260;
+    fntLFO.connect(fntMod).connect(fntBP.frequency);
+    fntLFO.start();
+
+    fountainGain = ctx.createGain();
+    fountainGain.gain.value = 0.0;
+
+    if (typeof ctx.createStereoPanner === 'function') {
+      fountainPanner = ctx.createStereoPanner();
+      fountainPanner.pan.value = 0;
+      fntSrc.connect(fntBP).connect(fountainGain).connect(fountainPanner).connect(limiter);
+    } else {
+      fntSrc.connect(fntBP).connect(fountainGain).connect(limiter);
+    }
+
+    // 5. Soft bicycle rolling & tire hum
+    const bikeSrc = createLoopSource(brownBuf, 1.9);
+    bikeFilter = ctx.createBiquadFilter();
+    bikeFilter.type = 'bandpass';
+    bikeFilter.frequency.value = 260;
+    bikeFilter.Q.value = 1.2;
+    bikeGain = ctx.createGain();
+    bikeGain.gain.value = 0.0;
+    bikeSrc.connect(bikeFilter).connect(bikeGain).connect(limiter);
+
+    // Keep reference to limiter for one-shot events
+    ctx._campusOut = limiter;
+    applyMasterLevel(false);
+  }
+
+  function unlock() {
+    if (disposed) return;
+    if (!ctx) initGraph();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      ctx.resume().then(() => {
+        unlocked = true;
+        applyMasterLevel(false);
+      }).catch(() => {});
+    } else if (ctx.state === 'running') {
+      unlocked = true;
+      applyMasterLevel(false);
+    }
+  }
+
+  function onVisibility() {
+    tabHidden = document.hidden;
+    applyMasterLevel(false);
+  }
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('keydown', unlock, { passive: true });
+    window.addEventListener('touchstart', unlock, { passive: true });
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibility);
+  }
+
+  function isReady() {
+    return !disposed && !muted && !tabHidden && !!ctx && ctx.state === 'running' && !!ctx._campusOut;
+  }
+
+  // ---------------------------------------------------------------------------
+  // One-shot procedural sound synthesizers
+  // ---------------------------------------------------------------------------
+
+  function playFootstep(surface, speed) {
+    if (!isReady()) return;
+    const now = ctx.currentTime;
+    const out = ctx._campusOut;
+
+    stepSide = -stepSide;
+    const jitter = 1 + stepSide * 0.055 + (Math.random() - 0.5) * 0.08;
+    const volScale = Math.min(1.15, Math.max(0.55, speed / 4.2));
+
+    // Surface acoustic profiles
+    let noiseFreq = 1550;
+    let noiseQ = 1.1;
+    let noiseDur = 0.036;
+    let noiseGainVal = 0.075 * volScale;
+    let thudFreqStart = 185;
+    let thudFreqEnd = 82;
+    let thudGainVal = 0.05 * volScale;
+    let thudDur = 0.042;
+    let usePink = false;
+
+    if (surface === 'grass') {
+      noiseFreq = 920;
+      noiseQ = 0.6;
+      noiseDur = 0.072;
+      noiseGainVal = 0.068 * volScale;
+      thudFreqStart = 115;
+      thudFreqEnd = 58;
+      thudGainVal = 0.022 * volScale;
+      thudDur = 0.05;
+      usePink = true;
+    } else if (surface === 'indoor') {
+      noiseFreq = 1280;
+      noiseQ = 1.45;
+      noiseDur = 0.038;
+      noiseGainVal = 0.068 * volScale;
+      thudFreqStart = 235;
+      thudFreqEnd = 105;
+      thudGainVal = 0.058 * volScale;
+      thudDur = 0.048;
+    } else if (surface === 'stairs') {
+      noiseFreq = 1480;
+      noiseQ = 1.25;
+      noiseDur = 0.042;
+      noiseGainVal = 0.082 * volScale;
+      thudFreqStart = 165;
+      thudFreqEnd = 72;
+      thudGainVal = 0.075 * volScale;
+      thudDur = 0.054;
+    }
+
+    // Filtered noise transient (shoe sole scrape/tap)
+    const src = ctx.createBufferSource();
+    src.buffer = usePink ? pinkBuf : whiteBuf;
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(noiseFreq * jitter, now);
+    bp.Q.value = noiseQ;
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(noiseGainVal, now + 0.004);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + noiseDur);
+
+    src.connect(bp).connect(g).connect(out);
+    src.start(now, Math.random() * 2.0, noiseDur + 0.015);
+
+    // Soft heel impact resonance
+    if (thudGainVal > 0.005) {
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(thudFreqStart * jitter, now);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(40, thudFreqEnd * jitter), now + thudDur);
+
+      const tg = ctx.createGain();
+      tg.gain.setValueAtTime(0.0001, now);
+      tg.gain.linearRampToValueAtTime(thudGainVal, now + 0.003);
+      tg.gain.exponentialRampToValueAtTime(0.0001, now + thudDur);
+
+      osc.connect(tg).connect(out);
+      osc.start(now);
+      osc.stop(now + thudDur + 0.01);
+    }
+  }
+
+  function playBikePedalTick(speed) {
+    if (!isReady()) return;
+    const now = ctx.currentTime;
+    const out = ctx._campusOut;
+    // Ultra-subtle mechanical chain/spoke tick
+    const src = ctx.createBufferSource();
+    src.buffer = whiteBuf;
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(2200 + Math.min(800, speed * 75), now);
+    bp.Q.value = 3.2;
+
+    const g = ctx.createGain();
+    const amp = 0.018 * Math.min(1.2, speed / 6.0);
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(amp, now + 0.002);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.018);
+
+    src.connect(bp).connect(g).connect(out);
+    src.start(now, Math.random() * 2.0, 0.025);
+  }
+
+  function playWheelieWhoosh() {
+    if (!isReady()) return;
+    const now = ctx.currentTime;
+    const out = ctx._campusOut;
+
+    const src = ctx.createBufferSource();
+    src.buffer = pinkBuf;
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(280, now);
+    bp.frequency.exponentialRampToValueAtTime(1150, now + 0.16);
+    bp.frequency.exponentialRampToValueAtTime(480, now + 0.28);
+    bp.Q.value = 1.4;
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(0.085, now + 0.06);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.29);
+
+    src.connect(bp).connect(g).connect(out);
+    src.start(now, Math.random() * 2.0, 0.32);
+  }
+
+  function playBirdsong() {
+    if (!isReady()) return;
+    const now = ctx.currentTime;
+    const out = ctx._campusOut;
+
+    // Gentle distant 2-3 note songbird phrase
+    const notes = 2 + (Math.random() > 0.45 ? 1 : 0);
+    const baseFreq = 2400 + Math.random() * 1100;
+    const panVal = (Math.random() * 2 - 1) * 0.72;
+    const dest = (typeof ctx.createStereoPanner === 'function') ? ctx.createStereoPanner() : null;
+    if (dest) {
+      dest.pan.value = panVal;
+      dest.connect(out);
+    }
+    const targetNode = dest || out;
+
+    let offset = 0;
+    for (let i = 0; i < notes; i++) {
+      const dur = 0.075 + Math.random() * 0.055;
+      const t0 = now + offset;
+      const fStart = baseFreq * (0.92 + Math.random() * 0.22);
+      const fPeak = fStart * (1.18 + Math.random() * 0.24);
+      const fEnd = fStart * (0.95 + Math.random() * 0.16);
+
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(fStart, t0);
+      osc.frequency.exponentialRampToValueAtTime(fPeak, t0 + dur * 0.45);
+      osc.frequency.exponentialRampToValueAtTime(fEnd, t0 + dur);
+
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(0.020 + Math.random() * 0.009, t0 + dur * 0.28);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+
+      osc.connect(g).connect(targetNode);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.015);
+      offset += dur + 0.045 + Math.random() * 0.06;
+    }
+  }
+
+  function playDistantRumble() {
+    if (!isReady()) return;
+    const now = ctx.currentTime;
+    const out = ctx._campusOut;
+
+    const dur = 2.6 + Math.random() * 1.4;
+    const src = ctx.createBufferSource();
+    src.buffer = brownBuf;
+
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(95, now);
+    lp.frequency.linearRampToValueAtTime(58, now + dur);
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(0.075, now + 0.45);
+    g.gain.exponentialRampToValueAtTime(0.032, now + dur * 0.55);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+
+    src.connect(lp).connect(g).connect(out);
+    src.start(now, Math.random() * 1.0, dur + 0.1);
+  }
+
+  function trigger(eventName) {
+    if (!eventName || !isReady()) return;
+    const now = ctx.currentTime;
+    const out = ctx._campusOut;
+    const name = String(eventName).toLowerCase();
+
+    if (name === 'wheelie') {
+      playWheelieWhoosh();
+      return;
+    }
+
+    if (name === 'jump') {
+      const src = ctx.createBufferSource();
+      src.buffer = pinkBuf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(340, now);
+      bp.frequency.exponentialRampToValueAtTime(920, now + 0.12);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.055, now + 0.025);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.14);
+      src.connect(bp).connect(g).connect(out);
+      src.start(now, Math.random() * 2, 0.16);
+      return;
+    }
+
+    if (name === 'land') {
+      playFootstep(lastSurface, 5.2);
+      return;
+    }
+
+    if (name === 'bell' || name === 'bikebell' || name === 'bike_bell') {
+      // Nostalgic dual-ring Vietnamese bicycle bell
+      for (const offset of [0, 0.12]) {
+        const t0 = now + offset;
+        for (const [freq, amp, dur] of [[1980, 0.055, 0.28], [3965, 0.025, 0.18], [2840, 0.018, 0.16]]) {
+          const osc = ctx.createOscillator();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(freq, t0);
+          const g = ctx.createGain();
+          g.gain.setValueAtTime(0.0001, t0);
+          g.gain.linearRampToValueAtTime(amp, t0 + 0.004);
+          g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+          osc.connect(g).connect(out);
+          osc.start(t0);
+          osc.stop(t0 + dur + 0.01);
+        }
+      }
+      return;
+    }
+
+    if (name === 'kick' || name === 'ball' || name === 'hit') {
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(145, now);
+      osc.frequency.exponentialRampToValueAtTime(48, now + 0.09);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.11, now + 0.004);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.10);
+      osc.connect(g).connect(out);
+      osc.start(now);
+      osc.stop(now + 0.11);
+      return;
+    }
+
+    if (name === 'score' || name === 'win' || name === 'pickup' || name === 'hunt') {
+      const freqs = (name === 'win') ? [523.25, 659.25, 783.99, 1046.5] : [587.33, 783.99, 880.0];
+      freqs.forEach((f, idx) => {
+        const t0 = now + idx * 0.075;
+        const osc = ctx.createOscillator();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(f, t0);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.0001, t0);
+        g.gain.linearRampToValueAtTime(0.055, t0 + 0.008);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.28);
+        osc.connect(g).connect(out);
+        osc.start(t0);
+        osc.stop(t0 + 0.30);
+      });
+      return;
+    }
+
+    if (name === 'gate' || name === 'door') {
+      const src = ctx.createBufferSource();
+      src.buffer = brownBuf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(220, now);
+      bp.frequency.linearRampToValueAtTime(160, now + 0.25);
+      bp.Q.value = 2.0;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.06, now + 0.04);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.28);
+      src.connect(bp).connect(g).connect(out);
+      src.start(now, Math.random() * 2, 0.3);
+      return;
+    }
+
+    if (name === 'incense') {
+      // Soft resonant chime for memorial incense lighting
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(660, now);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.04, now + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 1.1);
+      osc.connect(g).connect(out);
+      osc.start(now);
+      osc.stop(now + 1.15);
+      return;
+    }
+
+    if (name === 'sit' || name === 'ui' || name === 'click') {
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(name === 'sit' ? 210 : 620, now);
+      osc.frequency.exponentialRampToValueAtTime(name === 'sit' ? 120 : 420, now + 0.045);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.032, now + 0.004);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.05);
+      osc.connect(g).connect(out);
+      osc.start(now);
+      osc.stop(now + 0.055);
+    }
+  }
+
+  function update(state = {}) {
+    if (disposed || !ctx) return;
+
+    const dt = Math.max(0, Math.min(0.1, Number.isFinite(state.dt) ? state.dt : 0.016));
+    const x = Number.isFinite(state.x) ? state.x : 0;
+    const y = Number.isFinite(state.y) ? state.y : 0;
+    const z = Number.isFinite(state.z) ? state.z : 0;
+    const speed = Math.max(0, Number.isFinite(state.speed) ? state.speed : 0);
+    const grounded = state.grounded !== undefined ? !!state.grounded : true;
+    const bike = !!state.bike;
+    const wheelie = !!state.wheelie;
+    const surface = state.surface || 'tile';
+    const isNight = !!state.isNight;
+    const isRain = !!state.isRain;
+
+    lastSurface = surface;
+    clockT += dt;
+
+    if (!isReady()) {
+      prevWheelie = wheelie;
+      prevGrounded = grounded;
+      return;
+    }
+
+    const now = ctx.currentTime;
+    const tau = 0.22;
+
+    // 1. Ambient breeze (soft in clear day, gentler at night/rain)
+    const breezeTarget = isRain ? 0.016 : (isNight ? 0.020 : 0.042);
+    const breezeMod = 320 + Math.sin(clockT * 0.42) * 95 + Math.sin(clockT * 0.19) * 55;
+    breezeGain.gain.setTargetAtTime(breezeTarget, now, tau);
+    breezeFilter.frequency.setTargetAtTime(breezeMod, now, 0.35);
+
+    // 2. Rain ambience + occasional distant muffled rumble
+    const rainPatterTarget = isRain ? 0.115 : 0.0;
+    const rainBodyTarget = isRain ? 0.085 : 0.0;
+    rainPatterGain.gain.setTargetAtTime(rainPatterTarget, now, 0.35);
+    rainBodyGain.gain.setTargetAtTime(rainBodyTarget, now, 0.40);
+
+    if (isRain) {
+      rumbleTimer -= dt;
+      if (rumbleTimer <= 0) {
+        playDistantRumble();
+        rumbleTimer = 18.0 + Math.random() * 20.0;
+      }
+    }
+
+    // 3. Night crickets (clear night only)
+    const cricketTarget = (isNight && !isRain) ? 0.016 : 0.0;
+    cricketGain.gain.setTargetAtTime(cricketTarget, now, 0.45);
+
+    // 4. Occasional daytime birdsong (clear day only)
+    if (!isNight && !isRain) {
+      birdTimer -= dt;
+      if (birdTimer <= 0) {
+        playBirdsong();
+        birdTimer = 6.5 + Math.random() * 9.5;
+      }
+    }
+
+    // 5. Spatial fountain water splash attenuated by 3D distance to (0, 0, 11.8)
+    const dx = x - FOUNTAIN_X;
+    const dy = y - FOUNTAIN_Y;
+    const dz = z - FOUNTAIN_Z;
+    const dist = Math.hypot(dx, dy, dz);
+    const atten = (1 / (1 + (dist / 5.4) * (dist / 5.4))) * Math.max(0, 1 - dist / 32);
+    const fountainTarget = atten * (isRain ? 0.055 : 0.095);
+    fountainGain.gain.setTargetAtTime(fountainTarget, now, 0.12);
+    if (fountainPanner) {
+      const pan = Math.max(-0.75, Math.min(0.75, (-dx) / Math.max(6.0, dist)));
+      fountainPanner.pan.setTargetAtTime(pan, now, 0.12);
+    }
+
+    // 6. Bicycle rolling hum + pedal ticks + wheelie whoosh
+    if (bike && grounded && speed > 0.25) {
+      const normSpd = Math.min(1.0, speed / 8.5);
+      bikeGain.gain.setTargetAtTime(0.018 + normSpd * 0.048, now, 0.10);
+      bikeFilter.frequency.setTargetAtTime(220 + normSpd * 340, now, 0.10);
+      pedalAccum += speed * dt;
+      if (pedalAccum >= 1.35) {
+        pedalAccum %= 1.35;
+        playBikePedalTick(speed);
+      }
+    } else {
+      bikeGain.gain.setTargetAtTime(0.0, now, 0.10);
+      pedalAccum = 0;
+    }
+
+    if (bike && wheelie && !prevWheelie) {
+      playWheelieWhoosh();
+    }
+
+    // 7. Footsteps triggered by movement distance (when walking/running on ground)
+    if (!bike && grounded && speed > 0.35) {
+      const stride = speed > 4.2 ? 1.92 : 1.52;
+      stepAccum += speed * dt;
+      if (stepAccum >= stride) {
+        stepAccum -= stride;
+        playFootstep(surface, speed);
+      }
+    } else if (!grounded) {
+      stepAccum = 0;
+    }
+
+    // Subtle landing thud when touching down from a jump
+    if (grounded && !prevGrounded && !bike) {
+      playFootstep(surface, Math.max(3.8, speed));
+    }
+
+    prevWheelie = wheelie;
+    prevGrounded = grounded;
+  }
+
+  function setMuted(flag) {
+    muted = !!flag;
+    applyMasterLevel(false);
+  }
+
+  function isMuted() {
+    return muted;
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+      window.removeEventListener('touchstart', unlock);
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibility);
+    }
+    if (ctx && typeof ctx.close === 'function') {
+      ctx.close().catch(() => {});
+    }
+    ctx = null;
+  }
+
+  return {
+    update,
+    setMuted,
+    isMuted,
+    trigger,
+    dispose
+  };
+}

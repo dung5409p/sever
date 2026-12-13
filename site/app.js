@@ -1,0 +1,1147 @@
+import {huntRoomId,huntItems,sportCourts,sportSide} from '/campus-games.js';
+import {
+  FLOOR_H, stalls, mailSpot, tableSpot, campusSpots, worldActions,
+  zoneAt, floorOfY, findRoomAt, getGroundY, free, route, isGateClosed, setGateClosed, makeScene
+} from '/scene.js';
+import {canReachSeat,findReachableSeat,findSeatExit} from '/campus.js';
+import {sweepMove,groundTraction,wheelieDuration,wheelieLift} from '/physics.js';
+import {entrySpawn} from '/school.js';
+import {setupStudent} from '/student.js';
+import {setupProfiles} from '/profiles.js';
+import {setupAdmin} from '/social-tools.js';
+
+const get = id => document.getElementById(id);
+const keys = new Set();
+let adminPanelReady=false;
+let me = null, players = [], target = [], scene = null, area = 'chat', mailView = 'board';
+let snapshot = {players:[], chat:[], board:[], inbox:[]}, lastSent = '', moveBusy = false, pollBusy = false;
+const motionSamples=new Map(),emoteSamples=new Map(),courtTimes=new Map();
+let motionCursor=0,motionActiveUntil=0,motionTimer,motionBusy=false,motionAvailable=true;
+let liveMotion=null, liveReady=false;
+let hunt=null, huntKey='', gameBusy=false, huntLobbyOpen=false;
+let watchedCourt=null, courtEpoch=0, lastCourtRead=0, courtBusy=false;
+const enrolledCourts=new Set();
+let toastTimer, lastTime = performance.now(), lastMove = 0, shownHint = '', shownArea = '';
+let first=false,seatReturn=null,ridingBike=false,wheelieUntil=0;
+let lastDraw=0,nextDraw=0,lastClock=0;
+let sampleAt=0,draws=0,stableSamples=0,sampleRate=0,lastHud=-Infinity;
+
+function toast(message){
+  clearTimeout(toastTimer);
+  get('toast').textContent = message;
+  get('toast').hidden = false;
+  toastTimer = setTimeout(()=>{ get('toast').hidden = true; }, 2800);
+}
+
+async function api(path, body, signal){
+  const response = await fetch('/api/' + path, body === undefined ? {signal} : {
+    signal, method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify(body)
+  });
+  const result=await response.json().catch(()=>null);
+  if(!response.ok || !result){
+    const message=response.status===413?'Ảnh hoặc dữ liệu tải lên quá lớn.':
+      response.status>=500?'Máy chủ chưa phản hồi. Thử lại sau một chút nhé.':'Kết nối bị gián đoạn. Thử lại nhé.';
+    throw Object.assign(new Error(result?.error??message),{status:response.status,code:result?.code});
+  }
+  return result;
+}
+
+const chatDock=get('chat-dock'), chatToggle=get('chat-toggle'), chatContent=get('chat-content');
+function setChatOpen(open){
+  if(!open && chatContent.contains(document.activeElement))chatToggle.focus({preventScroll:true});
+  chatContent.hidden=!open;
+  chatToggle.setAttribute('aria-expanded',String(open));
+  get('chat-chevron').textContent=open?'▾':'▴';
+  if(open && area==='chat'){
+    const messages=get('messages');
+    messages.scrollTop=messages.scrollHeight;
+  }
+}
+chatToggle.onclick=()=>setChatOpen(chatContent.hidden);
+chatDock.addEventListener('keydown',event=>{
+  if(event.key==='Escape' && !chatContent.hidden){event.preventDefault();event.stopPropagation();setChatOpen(false);chatToggle.focus();}
+});
+if(window.visualViewport){
+  const viewport=window.visualViewport;
+  const syncKeyboard=()=>{
+    const input=chatContent.contains(document.activeElement) && document.activeElement.matches('input,textarea');
+    const offset=input?Math.max(0,document.documentElement.clientHeight-viewport.height-viewport.offsetTop):0;
+    if(offset<48){chatDock.style.removeProperty('--keyboard-bottom');chatDock.style.removeProperty('--keyboard-height');return;}
+    chatDock.style.setProperty('--keyboard-bottom',offset+8+'px');
+    chatDock.style.setProperty('--keyboard-height',Math.floor(viewport.height*.42)+'px');
+  };
+  for(const name of ['resize','scroll'])viewport.addEventListener(name,syncKeyboard);
+  chatDock.addEventListener('focusin',syncKeyboard);
+  chatDock.addEventListener('focusout',()=>requestAnimationFrame(syncKeyboard));
+}
+
+function selectArea(next){
+  if(next==='mail' && me?.role!=='student')return;
+  area = next;
+  get('chat-title').textContent=area==='mail'?'Hộp thư':'Chat trường';
+  for(const id of ['chat', 'mail']) get(id).hidden = id !== area;
+  document.querySelectorAll('[data-tab]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.tab === area)));
+  setChatOpen(true);
+}
+document.querySelectorAll('[data-tab]').forEach(b => b.addEventListener('click', ()=>selectArea(b.dataset.tab)));
+document.querySelectorAll('[data-mail]').forEach(b => b.addEventListener('click', ()=>{
+  mailView = b.dataset.mail;
+  document.querySelectorAll('[data-mail]').forEach(item => item.setAttribute('aria-pressed', String(item === b)));
+  drawFeed(get('letters'), snapshot[mailView], mailView==='board'?'Bảng confession vẫn còn trống.':'Chưa có thư riêng.', false, mailView);
+}));
+
+function drawFeed(list, items, emptyText, chat, view){
+  const key = view + '|' + items.map(i=>i.id).join(',');
+  if(list.dataset.key === key) return;
+  const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 45;
+  list.dataset.key = key;
+  const nodes = items.map(item=>{
+    const li = document.createElement('li'), author = document.createElement('strong'),
+          time = document.createElement('time'), body = document.createElement('span');
+    author.textContent = chat ? item.label : 'Ẩn danh';
+    const date = new Date(item.created);
+    time.dateTime = date.toISOString();
+    time.textContent = date.toLocaleTimeString('vi-VN', {hour:'2-digit', minute:'2-digit'});
+    body.textContent = item.body;
+    if(chat)li.append(time, author, body);else li.append(author, time, body);
+    return li;
+  });
+  if(!nodes.length){
+    const empty = document.createElement('li');
+    empty.className = 'empty'; empty.textContent = emptyText;
+    nodes.push(empty);
+  }
+  list.replaceChildren(...nodes);
+  if(chat && atBottom) list.scrollTop = list.scrollHeight;
+}
+
+function drawRoom(){
+  const {chat, board, inbox} = snapshot;
+  const notice=get('campus-notice');
+  if(notice.textContent!==(snapshot.notice??''))notice.textContent=snapshot.notice??'';
+  notice.hidden=!snapshot.notice;
+  get('online').textContent = players.length + ' online';
+  get('status').textContent = players.length + ' người trong trường';
+  get('inbox-count').textContent = inbox.length ? inbox.length + ' thư riêng' : '';
+  drawFeed(get('messages'), chat, 'Chào một câu để mở chuyện.', true, 'chat');
+  if(me.role==='guest')return;
+  drawFeed(get('letters'), mailView==='board'?board:inbox, mailView==='board'?'Bảng confession vẫn còn trống.':'Chưa có thư riêng.', false, mailView);
+  const select = get('recipient'), wanted = select.value;
+  const options = players.filter(p => p.id !== me.id && p.role==='student')
+    .sort((a,b) => a.name.localeCompare(b.name,'vi') || a.id.localeCompare(b.id));
+  const key = JSON.stringify(options.map(p=>[p.id, p.name]));
+  if(select.dataset.key !== key){
+    select.dataset.key = key;
+    select.replaceChildren(new Option('Bảng confession công khai',''), ...options.map(p=>new Option(p.name+' · '+p.id.slice(0,4), p.id)));
+    if(options.some(p=>p.id === wanted)) select.value = wanted;
+  }
+}
+
+function endSessionOnError(error){
+  if(error.code==='KICKED'){me=null;location.replace('/?kicked=1');}
+  else if(error.status===401||error.status===409){me=null;location.replace('/');}
+}
+
+function applyMotion(positions,serverTime){
+  const now=performance.now(),byId=new Map(players.map(player=>[player.id,player]));
+  for(const {id,y,bike,serverTime:sampleTime=serverTime,...point} of positions){
+    if(id===me?.id||!Number.isFinite(sampleTime))continue;
+    const player=byId.get(id);
+    if(sampleTime<(player?.positionTime??0)||sampleTime<(motionSamples.get(id)?.positionTime??0))continue;
+    Object.assign(point,{y:y??undefined,bike:!!bike,positionTime:sampleTime});
+    motionSamples.set(id,{point,positionTime:sampleTime,receivedAt:now});
+    if(player)Object.assign(player,point);
+    motionActiveUntil=now+1250;
+  }
+}
+function applyLiveEmote({id,name,duration,serverTime}){
+  const player=players.find(p=>p.id===id);
+  if(!player||id===me?.id||serverTime<(emoteSamples.get(id)?.serverTime??0))return;
+  const point={emote:name,emoteEnd:performance.now()+duration};
+  emoteSamples.set(id,{point,serverTime});
+  Object.assign(player,point);
+}
+function openLiveMotion(){
+  if(!me||document.hidden||liveMotion||!snapshot.livePositions||!window.EventSource)return;
+  liveMotion=new EventSource('/api/live-positions');
+  liveMotion.addEventListener('ready',()=>{
+    if(!liveReady)void poll();
+    liveReady=true;
+    clearTimeout(motionTimer);
+  });
+  liveMotion.addEventListener('positions',event=>applyMotion(JSON.parse(event.data)));
+  liveMotion.addEventListener('emote',event=>applyLiveEmote(JSON.parse(event.data)));
+  liveMotion.addEventListener('court',event=>{
+    const {game,state}=JSON.parse(event.data);
+    if(game===watchedCourt)receiveMatch(game,state,null);
+  });
+  liveMotion.onerror=()=>{
+    liveReady=false;
+    void pollMotion();
+  };
+}
+function closeLiveMotion(){
+  liveMotion?.close();
+  liveMotion=null;liveReady=false;
+}
+async function pollMotion(){
+  clearTimeout(motionTimer);
+  if(!me || document.hidden || motionBusy || !motionAvailable || liveReady)return;
+  motionBusy=true;
+  const started=performance.now();
+  let retry=false;
+  try{
+    const {serverTime,positions}=await api('positions?since='+motionCursor,undefined,AbortSignal.timeout?.(4500));
+    motionCursor=Math.max(motionCursor,serverTime);
+    applyMotion(positions,serverTime);
+  }catch(error){
+    retry=true;
+    if(error.status===404)motionAvailable=false;
+    endSessionOnError(error);
+  }finally{
+    motionBusy=false;
+    if(me && motionAvailable && !document.hidden && !liveReady){
+      const now=performance.now();
+      const interval=retry?1000:now<motionActiveUntil?145:300;
+      motionTimer=setTimeout(pollMotion,Math.max(30,interval-(now-started)));
+    }
+  }
+}
+
+async function poll(){
+  if(!me || pollBusy || document.hidden) return;
+  pollBusy = true;
+  try{
+    snapshot = await api('room');
+    const recent = new Map();
+    for(const msg of snapshot.chat) if(msg.speaker && Date.now() - msg.created < 6500) recent.set(msg.speaker, msg.body);
+    const now=performance.now();
+    const serverPlayers=new Map(snapshot.players.map(p=>[p.id,p]));
+    for(const [id,sample] of motionSamples){
+      const player=serverPlayers.get(id);
+      if(player?sample.positionTime<=(player.positionTime??snapshot.serverTime):now-sample.receivedAt>2500)motionSamples.delete(id);
+    }
+    for(const [id,sample] of emoteSamples)if(sample.serverTime<=snapshot.serverTime)emoteSamples.delete(id);
+    players=snapshot.players.map(p=>({...p,...motionSamples.get(p.id)?.point,speech:recent.get(p.id),
+      emoteEnd:now+Math.max(0,(p.emoteUntil??0)-snapshot.serverTime),...emoteSamples.get(p.id)?.point
+    }));
+    const own=players.find(player=>player.id===me.id);
+    if(own){me.admin=own.admin;showAdmin(me.admin===true);}
+    me.speech = recent.get(me.id);
+    applyHunt(snapshot.hunt,snapshot.serverTime);
+    drawRoom(); drawTalk();openLiveMotion();
+  }catch(error){
+    get('status').textContent = 'Đang kết nối lại…';
+    endSessionOnError(error);
+  }finally{ pollBusy = false; }
+}
+setInterval(poll, 1250);
+
+const profiles=setupProfiles({get,api,onNameChanged(name){
+  if(me)me.name=name;
+  void studentSetup.then(updateName=>updateName?.(name));
+}});
+function showAdmin(allowed){
+  const button=get('open-admin');button.hidden=!allowed;
+  if(allowed&&!adminPanelReady){setupAdmin({get,api});adminPanelReady=true;}
+  if(!allowed&&get('admin-panel')?.open)get('admin-panel').close();
+}
+const studentSetup=setupStudent({get, api, onSession(session){
+  const student=session.role==='student';
+  get('go-mail').hidden=!student;
+  document.querySelector('[data-tab=mail]').hidden=!student;
+  get('chat-tabs').hidden=!student;
+}, onEnter(player, avatar){
+  if(!player){ if(me) me.avatar = avatar; return; }
+  const floor=Number(/^f([0-3])_/.exec(player.map??'')?.[1]??0);
+  me=Object.assign(player,{y:player.y??floor*FLOOR_H,vx:0,vy:0,vz:0,speed:0,facing:0,bike:false});
+  lastSent='';
+  chatDock.hidden=false;
+  profiles.enable();
+  showAdmin(player.admin===true);
+  if(!scene)void initScene();
+  updateTray();
+  me.y=getGroundY(me.x,me.z,me.y);
+  if(!free(me.x,me.z,me.y))Object.assign(me,entrySpawn);
+  get('status').textContent = 'Đã vào THPT Nguyễn Trãi';
+  if(matchMedia('(pointer:coarse)').matches)toast('Kéo để xoay · Chụm hai ngón để zoom');
+  snapshot.livePositions=Boolean(player.livePositions);
+  openLiveMotion();
+  void poll();
+  void pollMotion();
+}});
+
+// Nút đổi chất lượng đồ họa (Cao / Vừa / Nhẹ cho điện thoại)
+const qualityLabels={high:'Đồ họa: Cao',medium:'Đồ họa: Vừa',low:'Đồ họa: Nhẹ'};
+const qualityOrder = ['high', 'medium', 'low'];
+const splatLabels={hybrid:'3DGS: Kết hợp',splat:'3DGS: Chỉ 3DGS',off:'3DGS: Tắt'};
+const splatOrder=['hybrid','splat','off'];
+function syncAudioBtn(){
+  const btn=get('audio-toggle');
+  if(!btn)return;
+  const muted=scene?.isMuted()??false;
+  btn.setAttribute('aria-pressed',String(!muted));
+  btn.textContent=muted?'Âm thanh: Tắt':'Âm thanh: Bật';
+}
+get('audio-toggle')?.addEventListener('click',()=>{
+  if(!scene)return;
+  const next=!scene.isMuted();
+  scene.setMuted(next);
+  syncAudioBtn();
+  if(!next)scene.triggerAudio('ui');
+  toast(next?'Đã tắt âm thanh 3D.':'Đã bật âm thanh 3D khuôn viên.');
+});
+function syncSplatBtn(){
+  const btn=get('splat-mode');
+  if(!btn)return;
+  const low=scene?.getQuality()==='low';
+  const mode=scene?.getSplatMode()??'off';
+  btn.disabled=!!low;
+  btn.textContent=low?'3DGS: Tạm tắt':splatLabels[mode]??'3DGS: Tắt';
+}
+get('splat-mode')?.addEventListener('click',()=>{
+  if(!scene)return;
+  const cur=scene.getSplatMode();
+  const next=splatOrder[(splatOrder.indexOf(cur)+1)%splatOrder.length];
+  scene.setSplatMode(next);
+  syncSplatBtn();
+  const st=scene.getSplatStatus();
+  toast(next==='off'?'Đã tắt lớp ảnh 3DGS.':st?.loaded?`Chế độ ${splatLabels[next]} (${st.count.toLocaleString('vi-VN')} splats).`:`Đang tải dữ liệu 3DGS (${splatLabels[next]})…`);
+});
+function syncShaderBtn(){
+  const enabled=scene?.getShader()??false, low=scene?.getQuality()==='low';
+  const button=get('shader');
+  button.setAttribute('aria-pressed',String(enabled&&!low));
+  button.textContent=low?'Shader: Tạm tắt':enabled?'Shader: Bật':'Shader: Tắt';
+  button.disabled=!!low;
+}
+get('shader').onclick=()=>{if(scene){scene.setShader(!scene.getShader());syncShaderBtn();}};
+function syncQualityBtn(){
+  syncShaderBtn();
+  syncAudioBtn();
+  syncSplatBtn();
+  const q = scene?.getQuality() ?? 'high';
+  get('quality').textContent = qualityLabels[q];
+}
+get('quality').addEventListener('click', ()=>{
+  if(!scene) return;
+  const next = qualityOrder[(qualityOrder.indexOf(scene.getQuality()) + 1) % qualityOrder.length];
+  scene.setQuality(next);
+  syncQualityBtn();
+  toast('Đã chuyển ' + qualityLabels[next] + (next==='low' ? ' (tối ưu tối đa cho máy yếu)' : ''));
+});
+
+// Chế độ thời gian (mặc định 100% theo giờ thực ngoài đời, có nút xem thử Sáng / Hoàng hôn / Đêm)
+const timeOrder = ['realtime', 'morning', 'sunset', 'night'];
+const timeLabels = {realtime:'Giờ thực', morning:'Thử: Sáng', sunset:'Thử: Chiều', night:'Thử: Đêm'};
+get('time-mode').addEventListener('click', ()=>{
+  if(!scene) return;
+  const next = timeOrder[(timeOrder.indexOf(scene.getTimeMode()) + 1) % timeOrder.length];
+  scene.setTimeMode(next);
+  get('time-mode').textContent = timeLabels[next];
+  toast(next === 'realtime' ? 'Đã đồng bộ lại theo thời gian thực ngoài đời!' : 'Đang xem thử ánh sáng: ' + timeLabels[next]);
+});
+
+// Chế độ thời tiết (Quang đãng / Nhiều mây / Mưa rào 3D)
+const weatherOrder = ['clear', 'cloudy', 'rain'];
+const weatherLabels = {clear:'Thời tiết: Quang', cloudy:'Thời tiết: Mây', rain:'Thời tiết: Mưa'};
+get('weather-mode').addEventListener('click', ()=>{
+  if(!scene) return;
+  const next = weatherOrder[(weatherOrder.indexOf(scene.getWeather()) + 1) % weatherOrder.length];
+  scene.setWeather(next);
+  get('weather-mode').textContent = weatherLabels[next];
+  toast('Đã đổi sang ' + weatherLabels[next]);
+});
+
+for(const id of ['chat-form', 'letter-form']) get(id).addEventListener('submit', async e=>{
+  e.preventDefault();
+  const input = e.currentTarget.elements.text, recipient = id==='letter-form' ? get('recipient').value : '';
+  const kind = id==='chat-form' ? 'chat' : recipient ? 'letter' : 'board';
+  const button = e.submitter; button.disabled = true;
+  try{
+    await api('post', {kind, recipient, text:input.value});
+    input.value = '';
+    if(kind !== 'chat') toast(kind==='letter' ? 'Đã gửi thư riêng.' : 'Confession đã gửi và đang chờ duyệt.');
+    await poll();
+  }catch(error){ toast(error.message); }
+  finally{ button.disabled = false; input.focus(); }
+});
+
+get('share').addEventListener('click', async()=>{
+  if(['127.0.0.1','localhost'].includes(location.hostname)){ toast('Nút mời cần địa chỉ của bản online.'); return; }
+  try{ await navigator.clipboard.writeText(location.origin + '/'); toast('Đã chép link mời.'); }
+  catch{ window.prompt('Link mời vào THPT Nguyễn Trãi 3D', location.origin + '/'); }
+});
+
+function standUpIfSeated(){
+  if(seatReturn && me){
+    const exit=findSeatExit(me,seatReturn);
+    if(!exit){toast('Chỗ đứng đang bị chắn.');return;}
+    me.x=exit.x;me.z=exit.z;me.y=exit.y;
+    seatReturn = null; me.seated = 0; me.seatKind = null;
+    get('sit').textContent = 'Ngồi ghế';
+  }
+}
+
+function setBike(enabled){
+  ridingBike=enabled;me.bike=enabled;me.wheelie=0;wheelieUntil=0;
+  get('touch-jump').textContent=enabled?'Bốc đầu':'Nhảy';
+  updateTray();
+}
+function jump(){
+  if(!me||!scene)return;
+  if(ridingBike){
+    const now=performance.now();
+    if(wheelieUntil>now)return;
+    if(me.speed<1.55){toast('Đạp xe lấy đà rồi bấm bốc đầu nhé.');return;}
+    wheelieUntil=now+wheelieDuration*1000;
+    return;
+  }
+  stopEmote();
+  if(me.seated){ standUpIfSeated(); return; }
+  const ground = getGroundY(me.x, me.z, me.y);
+  if(me.y <= ground + 0.12 && me.vy <= 0.5){
+    me.vy = 7.6;
+    scene?.triggerAudio('jump');
+  }
+}
+
+function walk(goal){
+  if(!me || activity.open) return;
+  stopEmote();
+  document.querySelector('.destinations').open=false;
+  standUpIfSeated();
+  const goalFloor = floorOfY(goal.y ?? 0);
+  // Nếu đang ở tầng trên mà bấm nút đi ra sân tầng 1 -> tự đưa về tầng 1 mượt
+  if(floorOfY(me.y) !== goalFloor){
+    me.x = goal.x; me.z = goal.z; me.y = goal.y ?? 0; me.vx = me.vy = me.vz = 0; target = [];
+    return;
+  }
+  const path = route(me, goal);
+  target = path;
+  if(!path.length) toast('Lối đi bị chắn — thử đi vòng hoặc dùng WASD / chọn phòng ở menu trên.');
+}
+
+function showMenu(open){
+  get('menu').hidden = !open;
+  get('go-food').setAttribute('aria-expanded', String(open));
+}
+get('go-food').addEventListener('click', ()=>showMenu(get('menu').hidden));
+for(const stall of stalls){
+  const button = document.createElement('button');
+  button.textContent = stall.name + ' · ' + [10000,20000,8000][stalls.indexOf(stall)].toLocaleString('vi-VN') + ' đ';
+  button.addEventListener('click', ()=>{
+    showMenu(false);
+    if(scene) walk({...stall, y:0});
+    else take(stall);
+  });
+  get('menu').append(button);
+}
+
+for(const btn of document.querySelectorAll('[data-spot]')){
+  btn.addEventListener('click', ()=>{
+    const spot = campusSpots[btn.dataset.spot];
+    if(spot) walk(spot);
+  });
+}
+get('go-mail').addEventListener('click', ()=>{ walk(mailSpot); selectArea('mail'); });
+get('go-table').addEventListener('click', ()=>{ walk(tableSpot); if(!scene) toast('Khu bàn ăn Căng tin'); });
+get('rotate').addEventListener('click', ()=>scene?.rotate());
+
+const items = ['bread','rice','tea'], prices = [10000,20000,8000];
+let selected = 0, shopping = false;
+async function trade(action, index){
+  if(!me || shopping) return;
+  shopping = true;
+  try{
+    me.wallet = await api('shop', {action, item:items[index]});
+    updateTray();
+    const message=(action==='buy' ? 'Đã mua ' : 'Đã ăn ') + stalls[index].name;
+    toast(message);return message;
+  }catch(e){ toast(e.message);return e.message; }
+  finally{ shopping = false; }
+}
+function take(stall){ return trade('buy', stalls.indexOf(stall)); }
+
+function applyHunt(state,serverTime){
+  if(!state||(hunt?.serverTime??0)>serverTime)return;
+  const {serverTime:_,...details}=state;
+  const key=JSON.stringify(details);
+  hunt={...details,serverTime};
+  if(key===huntKey)return;
+  huntKey=key;
+  scene?.showHunt(hunt);updateTray();
+  if(huntLobbyOpen&&activity.open){
+    if(hunt.phase==='lobby')drawHuntLobby();
+    else activity.close();
+  }
+}
+
+function receiveMatch(id,state,before){
+  const previous=courtTimes.get(id);
+  const revision=state.revision??0;
+  if(previous&&(revision<previous.revision || revision===previous.revision&&state.serverTime<previous.serverTime))return;
+  const now=Date.now();
+  const offset=before===null?(previous?.offset??(state.serverTime-now)):state.serverTime-(before+now)/2;
+  courtTimes.set(id,{revision,serverTime:state.serverTime,offset});
+  if(state.sides.includes(me?.id))enrolledCourts.add(id);
+  else enrolledCourts.delete(id);
+  scene?.setMatch(id,{...state,offset});
+}
+
+async function playGame(game,action,extra={}){
+  if(!me||gameBusy)return;
+  gameBusy=true;
+  try{
+    const before=Date.now();
+    const state=await api('game-action',{game,action,...extra},AbortSignal.timeout?.(4000));
+    if(game==='hunt'){
+      applyHunt(state,state.serverTime);
+      if(action==='pick')toast('Đã nhặt '+huntItems[extra.kind].name+'.');
+      if(action==='deposit')toast('Đã đặt vật phẩm cho đội.');
+      if(action==='start'&&activity.open)activity.close();
+    }else receiveMatch(game,state,before);
+  }catch(error){if(action!=='leave'||game==='hunt')toast(error.message);if(error.status===401||error.code==='KICKED')endSessionOnError(error);}
+  finally{gameBusy=false;}
+}
+
+async function refreshCourt(time){
+  const next=Object.keys(sportCourts).find(id=>sportSide(sportCourts[id],me)>=0)??null;
+  const left=[...enrolledCourts].find(id=>id!==next);
+  if(left&&!gameBusy){
+    enrolledCourts.delete(left);
+    void playGame(left,'leave');
+  }
+  if(next!==watchedCourt){
+    watchedCourt=next;lastCourtRead=0;courtEpoch++;
+  }
+  if(!next||courtBusy||document.hidden||time-lastCourtRead<(liveReady?400:170))return;
+  const before=Date.now(),epoch=courtEpoch;
+  courtBusy=true;lastCourtRead=time;
+  try{
+    const state=await api('game-state?game='+next,undefined,AbortSignal.timeout?.(2000));
+    if(epoch===courtEpoch&&!gameBusy)receiveMatch(next,state,before);
+  }catch(error){endSessionOnError(error);}
+  finally{courtBusy=false;}
+}
+
+function huntHud(){
+  if(hunt?.phase==='won')return {score:'Đội '+(hunt.winner+1)+' thắng cuộc',tip:'Đã hoàn thành Đốt sổ đầu bài.'};
+  if(hunt?.phase!=='search'||hunt.team===null)return null;
+  const stored=hunt.items.filter(p=>p.stored).length,carrying=hunt.items.filter(p=>p.mine).length;
+  return {score:'Đội '+(hunt.team+1)+' · '+stored+'/3 vật phẩm tại 12A2',
+    tip:stored===3?'Về lớp 12A2 để hoàn thành.':carrying?'Đang cầm '+carrying+' vật phẩm · Mang về lớp 12A2.':'Tìm bật lửa, giấy nhóm lửa và sổ quanh trường.'};
+}
+
+function updateTray(){
+  if(!me?.wallet) return;
+  get('tray-text').textContent = 'Ví · ' + me.wallet.balance.toLocaleString('vi-VN') + ' đ' + (ridingBike ? ' · Đang đi xe đạp' : '');
+  const bar = get('inventory'); bar.replaceChildren();
+  for(let i = 0; i < 9; i++){
+    const b = document.createElement('button'), qty = me.wallet[items[i]] ?? 0;
+    b.className = 'item-slot'; b.setAttribute('aria-pressed', String(i === selected));
+    const carried=hunt?.phase==='search'&&hunt.items[i-3]?.mine?hunt.items[i-3]:null;
+    b.title = carried ? huntItems[carried.kind].name : qty ? stalls[i].name + ' ×' + qty : 'Ô trống ' + (i + 1);
+    b.setAttribute('aria-label', b.title);
+    const key = document.createElement('small'); key.textContent = i + 1; b.append(key);
+    if(qty){
+      const icon = document.createElement('span'); icon.textContent = ['🥖','🍛','🍹'][i];
+      const count = document.createElement('b'); count.textContent = qty;
+      b.append(icon, count);
+    }
+    if(carried){
+      const img=document.createElement('img');img.src=huntItems[carried.kind].asset;img.alt='';b.append(img);
+      b.classList.add('hunt-occupied');
+    }
+    b.onclick = ()=>{ selected = i; updateTray(); };
+    bar.append(b);
+  }
+  get('eat').disabled = !me.wallet[items[selected]];
+}
+get('eat').onclick = ()=>trade('eat', selected);
+document.addEventListener('keydown', e=>{
+  if(me && !document.querySelector('dialog[open]') && !e.target.closest?.('input,textarea,select,dialog') && /^[1-9]$/.test(e.key)){
+    selected = Number(e.key) - 1; updateTray();
+  }
+});
+
+const dist3 = (a, b) => Math.hypot(a.x - b.x, (a.y ?? 0) - (b.y ?? 0), a.z - b.z);
+
+async function runWorldAction(act){
+  if(act.id==='parkingGate'){
+    if(scene){
+      scene.triggerAudio('gate');
+      toast(scene.toggleParkingGate()?'Đang mở cổng lán xe.':'Đang đóng cổng lán xe.');
+    }
+    return;
+  }
+  if(act.id === 'gate'){
+    const next = !isGateClosed(); setGateClosed(next);
+    scene?.triggerAudio('gate');
+    toast(next ? 'Đã đóng cổng chính.' : 'Đã mở cổng chính.');
+    return;
+  }
+  if(act.id === 'guard'){
+    const lines = [
+      'Bác bảo vệ: "42 phòng học cả 4 tầng đều mở cửa rồi, cháu leo cầu thang lên tham quan thoải mái nhé!"',
+      'Bác bảo vệ: "Sân sau mới có thêm sân cầu lông, bóng chuyền với bóng rổ đó cháu!"',
+      'Bác bảo vệ: "Xe đạp gửi ở lán xe bên phải trường nhé!"'
+    ];
+    toast(lines[Math.floor(Math.random() * lines.length)]);
+    return;
+  }
+  if(act.id === 'clock'){
+    const nowStr = new Date().toLocaleTimeString('vi-VN', {hour:'2-digit', minute:'2-digit', second:'2-digit'});
+    const quotes = [
+      '"Thiên tài là 1% cảm hứng và 99% mồ hôi" — T. Edison',
+      '"Học mà không suy nghĩ thì vô ích..." — Khổng Tử',
+      '"Một chữ Nhân là chữ tương sinh, một chữ Hòa..." — Nguyễn Trãi',
+      '"Hiền tài là nguyên khí quốc gia" — Thân Nhân Trung'
+    ];
+    toast(`Tháp Đồng Hồ (${nowStr}) · ${quotes[Math.floor(Math.random() * quotes.length)]}`);
+    return;
+  }
+  if(act.id === 'incense'){
+    scene?.lightIncense();
+    toast('Đã thắp hương tưởng niệm Danh nhân văn hóa thế giới Nguyễn Trãi.');
+    return;
+  }
+  if(act.id === 'bike'){
+    stopEmote();
+    setBike(!ridingBike);
+    toast(ridingBike ? 'Đã lấy xe đạp. Lấy đà rồi bấm Space hoặc nút Bốc đầu!' : 'Đã gửi xe đạp gọn gàng vào lán xe.');
+    return;
+  }
+  if(act.id === 'ballReset'){
+    scene?.resetFootball();
+    toast('Đã đặt bóng đá về giữa sân!');
+  }
+
+}
+
+function sitOnBench(seat){
+  if(!me || !seat || me.seated || !canReachSeat(me,seat)) return;
+  stopEmote();
+  if(ridingBike)setBike(false);
+  seatReturn = {x:me.x, y:me.y, z:me.z};
+  me.x = seat.x; me.y = seat.y; me.z = seat.z; me.vx = me.vy = me.vz = me.speed = 0; me.seated = 1; target = [];
+  me.seatKind = seat.kind;
+  scene?.triggerAudio('sit');
+  get('sit').textContent = 'Đứng dậy';
+
+}
+
+const activity = get('activity');
+const emoteMenu=get('emote-menu');
+const emoteToggle=get('open-emotes'),emoteStop=get('emote-stop');
+const emoteButtons=[...emoteMenu.querySelectorAll('[data-emote]')];
+const emoteDuration={wave:3200,dance:6000,meditate:30000};
+let emoteRequest=Promise.resolve(), emoteVersion=0;
+function syncEmote(name){
+  const version=++emoteVersion;
+  emoteRequest=emoteRequest.then(()=>api('emote',{name})).catch(error=>{
+    if(version===emoteVersion && me){me.emote=null;toast(error.message);}
+  });
+}
+function stopEmote(){
+  if(!me?.emote)return;
+  if(performance.now()<me.emoteEnd)syncEmote(null);
+  me.emote=null;
+}
+function chooseEmote(name){
+  closeEmotes(true);
+  if(!me || !scene)return;
+  if(!name){stopEmote();return;}
+  if(ridingBike || (!me.seated && Math.abs(me.y-getGroundY(me.x,me.z,me.y))>0.1)){
+    toast('Đứng trên mặt đất để dùng emote.');return;
+  }
+  standUpIfSeated();
+  if(me.seated)return;
+  keys.clear();target=[];me.vx=me.vz=me.speed=0;
+  me.emote=name;me.emoteEnd=performance.now()+emoteDuration[name];
+  syncEmote(name);
+}
+function closeEmotes(restoreFocus=false){
+  emoteMenu.hidden=true;
+  emoteToggle.setAttribute('aria-expanded','false');
+  if(restoreFocus)emoteToggle.focus({preventScroll:true});
+}
+emoteToggle.onclick=()=>{
+  if(!emoteMenu.hidden){closeEmotes(true);return;}
+  if(!me||!scene||document.querySelector('dialog[open]'))return;
+  keys.clear();target=[];
+  const active=me.emoteEnd>performance.now()?me.emote:null;
+  for(const button of emoteButtons)button.setAttribute('aria-pressed',String(button.dataset.emote===active));
+  emoteStop.disabled=!active;
+  emoteMenu.hidden=false;
+  emoteToggle.setAttribute('aria-expanded','true');
+  if(!matchMedia('(pointer:coarse)').matches)emoteButtons[0].focus({preventScroll:true});
+};
+get('emote-close').onclick=()=>closeEmotes(true);
+emoteStop.onclick=()=>chooseEmote(null);
+for(const button of emoteButtons)button.onclick=()=>chooseEmote(button.dataset.emote);
+document.addEventListener('pointerdown',event=>{
+  if(!emoteMenu.hidden&&!emoteMenu.contains(event.target)&&!emoteToggle.contains(event.target))closeEmotes();
+});
+document.addEventListener('keydown',event=>{
+  if(emoteMenu.hidden||!['Escape','KeyG','Digit1','Digit2','Digit3'].includes(event.code))return;
+  event.preventDefault();event.stopPropagation();
+  if(event.repeat)return;
+  if(event.code==='Escape'||event.code==='KeyG')closeEmotes(true);
+  else emoteButtons[Number(event.code.at(-1))-1].click();
+},true);
+let focusPoint = null;
+let conversation = null;
+function openActivity(title){
+  closeEmotes();
+  keys.clear(); target=[]; me.vx=me.vz=0;
+  document.querySelector('.destinations').open=false;
+  get('activity-title').textContent=title;
+  get('activity-body').replaceChildren();
+  get('activity-feedback').textContent='';
+  activity.showModal();
+}
+get('activity-close').onclick=()=>activity.close();
+activity.addEventListener('close',()=>{huntLobbyOpen=false;conversation=null;keys.clear();});
+function drawHuntLobby(){
+  const content=get('activity-body');
+  content.replaceChildren();
+  const text=document.createElement('p');
+  text.textContent='Lập 4 đội ở lớp 12A2. Tìm 3 vật phẩm, mang về lớp và hoàn thành thử thách trước các đội khác.';
+  content.append(text);
+  get('activity-feedback').textContent=(hunt?.waiting??0)+' người đang chờ · Cần ít nhất 4 người';
+  for(const [action,label] of [[hunt?.queued?'leave':'join',hunt?.queued?'Rời hàng chờ':'Vào hàng chờ'],['start','Bắt đầu chia đội']]){
+    const b=document.createElement('button');b.type='button';b.textContent=label;
+    if(action==='start')b.disabled=(hunt?.waiting??0)+(hunt?.queued?0:1)<4;
+    b.onclick=()=>playGame('hunt',action);content.append(b);
+  }
+}
+function huntAction(){
+  if(!hunt||me.seated||me.bike)return null;
+  const inClass=findRoomAt(me.x,me.z,me.y)?.id===huntRoomId;
+  const perform=(action,extra={})=>playGame('hunt',action,{round:hunt.round,...extra});
+  if(hunt.phase==='lobby'&&inClass)return {area:'12A2',label:'Lập đội săn sổ',run:()=>{
+    openActivity('Đốt sổ đầu bài');huntLobbyOpen=true;drawHuntLobby();
+  }};
+  if(hunt.phase!=='search'||hunt.team===null)return null;
+  if(inClass&&hunt.items.every(item=>item.stored))return {area:'12A2',label:'Đốt sổ đầu bài',run:()=>perform('finish')};
+  if(inClass&&hunt.items.some(item=>item.mine))return {area:'12A2',label:'Đặt vật phẩm của đội',run:()=>perform('deposit')};
+  for(const item of hunt.items){
+    if(item.carried||item.stored||Math.abs(me.y-item.y)>.34||Math.hypot(me.x-item.x,me.z-item.z)>1.42)continue;
+    const y=me.y,steps=12;
+    if(!Array.from({length:steps+1},(_,i)=>i/steps).every(t=>free(me.x+(item.x-me.x)*t,me.z+(item.z-me.z)*t,y)))continue;
+    return {area:'Đội '+(hunt.team+1),label:'Nhặt '+huntItems[item.kind].name,run:()=>perform('pick',{kind:item.kind})};
+  }
+  return null;
+}
+function shop(){
+  openActivity('Mua đồ ở căng tin');
+  const feedback=get('activity-feedback');
+  const balance=()=>me.wallet.balance.toLocaleString('vi-VN')+' đ';
+  feedback.textContent='Số dư · '+balance();
+  stalls.forEach((stall,i)=>{
+    const button=document.createElement('button');
+    button.textContent=stall.name+' · '+prices[i].toLocaleString('vi-VN')+' đ';
+    button.onclick=async()=>{
+      if(shopping)return;
+      const result=await trade('buy',i);
+      if(activity.open&&!conversation)feedback.textContent=result+' · Số dư '+balance();
+    };
+    get('activity-body').append(button);
+  });
+}
+function talk(player){
+  openActivity('Nói chuyện với '+player.name);
+  const body=get('activity-body'), feed=document.createElement('ul');
+  conversation=player.id; feed.className='feed';feed.id='talk-feed';
+  const form=document.createElement('form'), input=document.createElement('input'), send=document.createElement('button');
+  input.required=true;input.maxLength=Math.max(1,248-player.name.length);
+  input.placeholder='Nói trong chat trường…';input.setAttribute('aria-label','Lời nhắn công khai');
+  send.textContent='Gửi';form.append(input,send);
+  const profile=document.createElement('button');
+  profile.type='button';profile.textContent='Xem hồ sơ';
+  profile.onclick=()=>{activity.close();void profiles.openProfile(player.id);};
+  body.append(profile,feed,form);
+  drawTalk();input.focus();
+  form.onsubmit=async e=>{
+    e.preventDefault();if(!input.value.trim()||send.disabled)return;
+    send.disabled=true;
+    try{await api('post',{kind:'chat',text:'@'+player.name+' '+input.value.trim()});input.value='';await poll();}
+    catch(error){get('activity-feedback').textContent=error.message;}
+    finally{send.disabled=false;}
+  };
+}
+function drawTalk(){
+  if(!conversation)return;
+  drawFeed(get('talk-feed'),snapshot.chat.filter(m=>m.speaker===conversation||m.speaker===me.id),
+    'Chưa có lời trò chuyện. Tin nhắn sẽ hiện trong chat trường.',true,'talk');
+}
+function aimedAction(){
+  const heading=scene?.heading()??0;
+  let best=null, score=-Infinity;
+  function consider(x,y,z,action){
+    const dx=x-me.x,dz=z-me.z,d=Math.hypot(dx,dz);
+    if(d>3.6||Math.abs(y-me.y)>1.9)return;
+    const alignment=(-dx*Math.sin(heading)-dz*Math.cos(heading))/Math.max(.01,d);
+    const rank=alignment-.025*d;
+    if(alignment<.50||rank<=score)return;
+    score=rank;best=action;focusPoint={x,y,z,person:action.person};
+  }
+  for(const p of players){
+    if(p.id===me.id)continue;
+    const floor=Number(/^f([0-3])_/.exec(p.map??'')?.[1]??0);
+    consider(p.x,p.y??floor*FLOOR_H,p.z,{person:p.id,area:p.name,label:'Nói chuyện',run:()=>talk(p)});
+  }
+  for(const s of stalls)consider(s.x,0,s.counterZ,{area:'Căng tin',label:'Mua đồ',run:shop});
+  return best;
+}
+function nearby(){
+  focusPoint=null;
+  if(!me||activity.open)return null;
+  const huntInteraction=huntAction();
+  if(huntInteraction)return huntInteraction;
+  const sport=scene?.getSportAction(me);
+  if(sport)return sport;
+  if(!me.seated){
+    const aimed=aimedAction();
+    if(aimed)return aimed;
+  }
+  // 2. Viết phấn lên bảng xanh trong BẤT KỲ phòng học nào trong 42 phòng!
+  const rm = findRoomAt(me.x, me.z, me.y);
+  if(rm && Math.hypot(me.x - rm.board.ax, me.z - rm.board.az) < 2.6){
+    return {
+      area:`${rm.name} · Bục giảng`,
+      label:`Viết phấn lên bảng ${rm.name}`,
+      run:()=>{
+        const txt = window.prompt(`Viết lên bảng xanh ${rm.name}:`, rm.boardText);
+        if(txt !== null && txt.trim()){
+          scene?.setRoomBoard(rm, txt.trim());
+          toast(`Đã viết phấn lên bảng ${rm.name}!`);
+        }
+      }
+    };
+  }
+  // 3. Quầy ăn Căng tin
+  if(me.y < 1.2){
+    if(me.role==='student' && Math.hypot(mailSpot.x - me.x, mailSpot.z - me.z) < 2.3){
+      return {area:'Hộp thư Confession', label:'Mở hộp thư bí mật', run:()=>selectArea('mail')};
+    }
+  }
+  // 4. Vật thể tương tác ngoài sân
+  for(const act of worldActions){
+    if(dist3(act, me) < act.r){
+      let label = act.label;
+      if(act.id==='parkingGate')label=scene?.parkingGateOpen()?'Đóng cổng lán xe':'Mở cổng lán xe';
+      if(act.id === 'gate') label = isGateClosed() ? 'Mở cổng xếp inox' : 'Đóng cổng xếp inox';
+      if(act.id === 'bike') label = ridingBike ? 'Gửi xe đạp vào lán' : 'Lấy xe đạp chạy quanh trường';
+      return {area:act.area, label, run:()=>runWorldAction(act)};
+    }
+  }
+  if(me.seated)return {area:'Ghế',label:'Đứng dậy',run:standUpIfSeated};
+  const seat=findReachableSeat(me);
+  if(seat)return {area:'Ghế',label:'Ngồi xuống',run:()=>sitOnBench(seat)};
+  return null;
+}
+
+get('action').addEventListener('click', ()=>nearby()?.run());
+document.addEventListener('keydown', e=>{
+  if(e.code === 'Escape') showMenu(false);
+  if(!me || document.querySelector('dialog[open]') || e.target.closest?.('input,textarea,select,dialog')) return;
+  if(e.target.closest?.('button,summary') && e.code==='Space')return;
+  if(e.code==='KeyG' && !e.repeat){e.preventDefault();get('open-emotes').click();return;}
+  if(e.key === 'Shift') keys.add(e.code);
+  if(e.code === 'Space'){ e.preventDefault(); if(!e.repeat) jump(); return; }
+  if(e.code === 'F5' && !e.ctrlKey && !e.metaKey && !e.shiftKey){
+    e.preventDefault(); if(!e.repeat) get('eye').click(); return;
+  }
+  if(e.code === 'KeyE' && !e.repeat){
+    e.preventDefault();
+    if(me.seated)standUpIfSeated();
+    else nearby()?.run();
+    return;
+  }
+  if(['KeyW','KeyA','KeyS','KeyD','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code)){
+    e.preventDefault(); keys.add(e.code); target = [];
+  }
+});
+
+const heldTouches = new Map();
+for(const button of document.querySelectorAll('[data-key]')){
+  const key = button.dataset.key;
+  button.onpointerdown = e=>{
+    if(!me) return; e.preventDefault(); button.setPointerCapture(e.pointerId);
+    heldTouches.set(e.pointerId, key); keys.add(key); target = []; button.classList.add('held');
+  };
+  const release = e=>{
+    heldTouches.delete(e.pointerId);
+    if(![...heldTouches.values()].includes(key)){ keys.delete(key); button.classList.remove('held'); }
+  };
+  button.onpointerup = release; button.onpointercancel = release; button.onlostpointercapture = release;
+}
+get('touch-jump').onclick = ()=>jump();
+
+document.addEventListener('visibilitychange', ()=>{
+  if(document.hidden){
+    clearTimeout(motionTimer);
+    closeLiveMotion();
+    keys.clear();heldTouches.clear();document.querySelectorAll('.held').forEach(b=>b.classList.remove('held'));
+  }else{
+    void poll();void pollMotion();openLiveMotion();
+  }
+});
+document.addEventListener('keyup', e=>keys.delete(e.code));
+addEventListener('blur', ()=>keys.clear());
+document.addEventListener('focusin', e=>{ if(e.target.closest?.('input,textarea,select,dialog')) keys.clear(); });
+
+get('eye').onclick = ()=>{
+  if(!scene) return;
+  first = !first; scene.firstPerson(first);
+  get('eye').textContent = first ? 'Nhìn từ trên' : 'Góc nhìn thứ nhất';
+};
+
+get('sit').onclick = ()=>{
+  if(!me || !scene) return;
+  if(seatReturn){ standUpIfSeated(); return; }
+  const seat=findReachableSeat(me);
+  if(!seat){toast('Đến gần ghế hoặc vào lớp qua cửa để ngồi.');return;}
+  sitOnBench(seat);
+};
+
+// VẬT LÝ DI CHUYỂN MƯỢT: gia tốc, ma sát, trọng lực nhảy, leo cầu thang 4 tầng & bước lên bục giảng!
+function motion(dt){
+  if(me.seated){ me.speed = 0; return; }
+  const indoors=Boolean(findRoomAt(me.x,me.z,me.y));
+  // Tự dựng xe đạp nếu vào tòa nhà hoặc lên tầng
+  if(ridingBike && (me.y > 0.6 || indoors)){
+    setBike(false);
+    toast('Đã dựng xe ngoài sân trước khi vào lớp học.');
+  }
+
+  const dx = Number(keys.has('KeyD')||keys.has('ArrowRight')) - Number(keys.has('KeyA')||keys.has('ArrowLeft'));
+  const dz = Number(keys.has('KeyS')||keys.has('ArrowDown'))  - Number(keys.has('KeyW')||keys.has('ArrowUp'));
+  const sprint = keys.has('ShiftLeft') || keys.has('ShiftRight');
+  const traction=groundTraction(me.x,me.z,scene?.getWeather()==='rain',ridingBike,indoors,me.y);
+  if(ridingBike){
+    if(me.speed<=.70)wheelieUntil=0;
+    me.wheelie=wheelieLift((wheelieUntil-performance.now())/1000);
+  }
+  const raised=me.wheelie||0;
+  const maxSpd=(ridingBike?(sprint?12.2:9.4):(sprint?8.2:5.0))*(.75+.25*traction)*(1-raised*.13);
+
+  let wishX = 0, wishZ = 0, waypoint = null;
+  if(dx || dz){
+    stopEmote();
+    const a = scene?.heading() ?? 0, c = Math.cos(a), s = Math.sin(a), n = Math.hypot(dx, dz);
+    wishX = (dx*c + dz*s) / n;
+    wishZ = (-dx*s + dz*c) / n;
+  } else if(target.length){
+    const p = target[0], gap = Math.hypot(p.x - me.x, p.z - me.z);
+    if(gap <= Math.min(0.04,maxSpd*dt) && free(p.x,p.z,me.y)){
+      me.x=p.x; me.z=p.z; me.vx=me.vz=0; target.shift();
+    } else if(gap>0){
+      waypoint={gap,x:(p.x-me.x)/gap,z:(p.z-me.z)/gap};
+      wishX=waypoint.x; wishZ=waypoint.z;
+    }
+  }
+
+  // Gia tốc & ma sát tự nhiên (trên không điều khiển chậm hơn một chút cho giống vật lý thật)
+  const groundNow = getGroundY(me.x, me.z, me.y);
+  const grounded = me.y <= groundNow + 0.08 && me.vy <= 0.1;
+  const accel=waypoint?30:grounded?(ridingBike?(wishX||wishZ?14-raised*5:5.5):(wishX||wishZ?28:20))*traction:9;
+  const tvx = wishX * maxSpd, tvz = wishZ * maxSpd;
+  const blend = Math.min(1, accel * dt);
+  me.vx += (tvx - me.vx) * blend;
+  me.vz += (tvz - me.vz) * blend;
+  if(!wishX && !wishZ && Math.hypot(me.vx, me.vz) < 0.08){ me.vx = 0; me.vz = 0; }
+
+  const step=waypoint?Math.min(waypoint.gap,Math.hypot(me.vx,me.vz)*dt):0;
+  const hit=sweepMove(me,waypoint?waypoint.x*step:me.vx*dt,waypoint?waypoint.z*step:me.vz*dt,free,Boolean(waypoint));
+  if(hit.blockedX)me.vx=0;
+  if(hit.blockedZ)me.vz=0;
+  if(hit.blockedX||hit.blockedZ){wheelieUntil=0;me.wheelie=0;}
+  if(waypoint && (hit.blockedX||hit.blockedZ))target=[];
+
+  // Trọng lực & độ cao bề mặt (cầu thang chữ U, sàn tầng 1-4, bục giảng, sân khấu, tượng đài!)
+  const newGround = getGroundY(me.x, me.z, me.y);
+  if(grounded && newGround-me.y<=.63 && newGround-me.y>=-.29 && me.vy<=0){
+    me.y = newGround;
+    me.vy = 0;
+  } else {
+    me.vy -= 22.0 * dt;
+    me.y += me.vy * dt;
+    if(me.y <= newGround){
+      me.y = newGround;
+      me.vy = 0;
+    }
+  }
+
+  me.speed = Math.hypot(me.vx, me.vz);
+  if(me.speed > 0.2) me.facing = Math.atan2(me.vx, me.vz);
+}
+
+function updateSportHud(state){
+  const hud=get('sport-hud'),meter=get('shot-meter');
+  hud.hidden=!state;
+  if(!state)return;
+  const score=get('sport-score'),tip=get('sport-tip');
+  if(score.textContent!==state.score)score.textContent=state.score;
+  if(tip.textContent!==state.tip)tip.textContent=state.tip;
+  meter.hidden=state.power==null;
+  if(state.power!=null)meter.style.setProperty('--power',state.power);
+}
+document.querySelector('.graphics-menu').addEventListener('toggle',e=>{
+  if(e.target.open)document.querySelector('.destinations').open=false;
+});
+document.querySelector('.destinations').addEventListener('toggle',e=>{
+  if(e.target.open)document.querySelector('.graphics-menu').open=false;
+});
+document.querySelector('.tools-menu').addEventListener('click',e=>{
+  if(e.target.closest('button'))e.currentTarget.open=false;
+});
+
+function frame(time){
+  const dt = Math.min((time - lastTime) / 1000, 0.05); lastTime = time;
+  const modal=document.querySelector('dialog[open]');
+  if(me){
+    if(scene&&!modal)motion(dt);
+    const zone = zoneAt(me.x, me.z, me.y);
+    if(time-lastHud>=70){
+    lastHud=time;
+    const action = modal?null:nearby();
+    void refreshCourt(time);
+    updateSportHud(modal?null:scene?.getSportStatus(me)??huntHud());
+
+    const areaText = action?.area ?? zone.label;
+    const hint=action?'Bấm E để: '+action.label:ridingBike?'WASD đạp xe · Shift tăng tốc · Space bốc đầu':'WASD đi · Shift chạy · Space nhảy · E tương tác · G emote';
+    if(hint !== shownHint || areaText !== shownArea){
+      shownHint = hint; shownArea = areaText;
+      get('area').textContent = areaText;
+      get('action').hidden = !action;
+      if(action) get('action').textContent = action.label;
+      get('hint').textContent = hint;
+    }
+    }
+    const x = Math.round(me.x*100)/100, z = Math.round(me.z*100)/100;
+    const mapTag = `f${zone.floor}_${zone.id.replace(/^f\d_/, '')}`;
+    const y=Math.round(me.y*100)/100;
+    const wheelie=Math.round((me.wheelie??0)*20)/20;
+    const point=[x,y,z,mapTag,me.seated,ridingBike,wheelie].join(',');
+    if(scene && point !== lastSent && !moveBusy && time - lastMove >= (liveReady?45:90)){
+      lastMove = time; moveBusy = true;
+      motionActiveUntil=time+1250;
+      api('move', {x,y,z,map:mapTag,seated:!!me.seated,bike:ridingBike,wheelie},AbortSignal.timeout?.(4500))
+        .then(()=>{ lastSent = point; })
+        .catch(endSessionOnError)
+        .finally(()=>{ moveBusy = false; });
+    }
+  }
+  if(scene){
+    const rate=modal?10:scene.frameRate(), interval=1000/rate;
+    if(rate!==sampleRate || time-lastDraw>600){
+      sampleAt=time;draws=stableSamples=0;sampleRate=rate;nextDraw=time;
+    }
+    if(time+1>=nextDraw){
+      const renderList=me?[...players.filter(p=>p.id!==me.id),me]:[];
+      scene.markFocus(focusPoint);
+      scene.render(renderList,me?.id,Math.min(.10,(time-lastDraw)/1000),time/1000);
+      lastDraw=time;nextDraw=Math.max(time-interval*.65,nextDraw)+interval;
+      draws++;
+    }
+    if(time-sampleAt>=1750){
+      const fraction=draws*1000/(time-sampleAt)/rate;
+      if(!modal && fraction<.86){scene.adaptResolution(-.10);stableSamples=0;}
+      else if(!modal && fraction>.97 && ++stableSamples>=3){scene.adaptResolution(.06);stableSamples=0;}
+      else if(fraction<=.97)stableSamples=0;
+      sampleAt=time;draws=0;
+    }
+    if(time-lastClock>=500){
+      const cs=scene.getClockStatus();
+      if(get('clock-badge').title!==cs){
+        const [timeLabel,...detail]=cs.split(' · ');
+        get('clock-badge').title=cs;
+        get('clock-time').textContent=timeLabel;
+        get('clock-detail').textContent=detail.join(' · ');
+      }
+      lastClock=time;
+    }
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+let calPanel=null, syncCalPanel=null;
+function setupCalibratePanel(){
+  if(calPanel || new URLSearchParams(location.search).get('calibrate')!=='1' || !scene)return;
+  const panel=document.createElement('section');
+  panel.className='splat-calibrate';
+  panel.setAttribute('aria-label','Căn chỉnh 3DGS');
+  const title=document.createElement('h3');
+  title.textContent='Căn chỉnh 3DGS';
+  panel.append(title);
+  const fields=[
+    ['posX','Pos X',-40,40,0.1],['posY','Pos Y',-15,15,0.05],['posZ','Pos Z',-40,40,0.1],
+    ['rotX','Rot X',-3.14,3.14,0.01],['rotY','Rot Y',-3.14,3.14,0.01],['rotZ','Rot Z',-3.14,3.14,0.01],
+    ['scale','Scale',0.1,30,0.05]
+  ];
+  const inputs={};
+  const apply=()=>{
+    scene.setSplatTransform({
+      position:[+inputs.posX.value,+inputs.posY.value,+inputs.posZ.value],
+      rotation:[+inputs.rotX.value,+inputs.rotY.value,+inputs.rotZ.value],
+      scale:+inputs.scale.value
+    });
+  };
+  for(const [k,lbl,min,max,step] of fields){
+    const row=document.createElement('label');
+    const name=document.createElement('span');name.textContent=lbl;
+    const inp=document.createElement('input');inp.type='range';inp.min=min;inp.max=max;inp.step=step;
+    const out=document.createElement('output');
+    inp.oninput=()=>{out.textContent=Number(inp.value).toFixed(2);apply();};
+    row.append(name,inp,out);panel.append(row);
+    inputs[k]=inp;inp._out=out;
+  }
+  syncCalPanel=()=>{
+    const tr=scene.getSplatTransform();
+    if(!tr)return;
+    const vals={posX:tr.position[0],posY:tr.position[1],posZ:tr.position[2],
+      rotX:tr.rotation[0],rotY:tr.rotation[1],rotZ:tr.rotation[2],scale:tr.scale};
+    for(const [k,v] of Object.entries(vals)){
+      inputs[k].value=v;inputs[k]._out.textContent=Number(v).toFixed(2);
+    }
+  };
+  const actions=document.createElement('div');actions.className='cal-actions';
+  const copyBtn=document.createElement('button');copyBtn.type='button';copyBtn.textContent='Chép JSON';
+  copyBtn.onclick=async()=>{
+    const json=JSON.stringify(scene.getSplatTransform(),null,2);
+    try{await navigator.clipboard.writeText(json);toast('Đã chép JSON transform 3DGS.');}
+    catch{window.prompt('3DGS defaultTransform JSON',json);}
+  };
+  const closeBtn=document.createElement('button');closeBtn.type='button';closeBtn.textContent='Ẩn';
+  closeBtn.onclick=()=>{panel.hidden=true;};
+  actions.append(copyBtn,closeBtn);panel.append(actions);
+  get('stage').append(panel);
+  calPanel=panel;
+  syncCalPanel();
+}
+
+async function initScene(){
+  const root=get('scene');
+  root.dataset.loading='true';
+  try{
+    const {default:T}=await import('/three-r170.js');
+    scene=makeScene(T,root,ev=>{
+      if(ev.type==='toast' && ev.text)toast(ev.text);
+      if(ev.type==='sport-action')void playGame(ev.game,ev.action);
+      if(ev.type==='splat-status'){ syncSplatBtn(); syncCalPanel?.(); }
+    });
+    scene.showHunt(hunt);
+    get('open-emotes').hidden=false;
+    syncQualityBtn();
+    setupCalibratePanel();
+  }catch(error){
+    console.error('Khởi tạo cảnh 3D',error);
+    root.textContent='Không tải được cảnh 3D. Chat và hộp thư vẫn dùng được.';
+    root.style.cssText='display:grid;place-items:center;padding:7rem 1rem;text-align:center';
+    for(const id of ['rotate','shader','quality','time-mode','weather-mode','audio-toggle','splat-mode'])get(id)&&(get(id).disabled=true);
+  }finally{delete root.dataset.loading;}
+}

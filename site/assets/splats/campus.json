@@ -1,0 +1,59 @@
+{
+  "format": "splat-v1",
+  "quatOrder": "wxyz",
+  "count": 104765,
+  "bytesPerSplat": 32,
+  "sizeBytes": 3352480,
+  "source": "04_2024-04-08_Flycam_SanVang_jxCPtlGpSZw.mkv",
+  "steps": 20000,
+  "registeredFrames": 120,
+  "totalFrames": 120,
+  "bounds": {
+    "min": [
+      -68.825,
+      -0.689,
+      -42.968
+    ],
+    "max": [
+      72.093,
+      13.762,
+      65.484
+    ],
+    "center": [
+      1.634,
+      6.537,
+      11.258
+    ]
+  },
+  "defaultTransform": {
+    "position": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "rotation": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "scale": 1.0
+  },
+  "alignment": {
+    "scale": 17.2779,
+    "scaleByHeight": 23.1218,
+    "scaleByWidth": 15.1329,
+    "camStartCampus": [
+      1.88,
+      13.97,
+      -2.15
+    ],
+    "camEndCampus": [
+      -10.42,
+      71.55,
+      189.66
+    ],
+    "camTravelMeters": 191.81,
+    "camStartHeightMeters": 13.07,
+    "camEndHeightMeters": 70.65
+  }
+}
