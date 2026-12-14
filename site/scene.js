@@ -12,7 +12,7 @@ import {
   floorSlabs, campusSpots, worldActions, isGateClosed, setGateClosed, parkingGate, parkingGateBounds, setParkingGateOffset, memorialLayout,
   getGroundY, floorOfY, findRoomAt, getCutaway, free, zoneAt, route
 } from '/campus.js';
-import {createCharacter, updateCharacter} from '/character.js';
+import {createCharacter, updateCharacter, getAvatarKey, updateCharacterAppearance} from '/character.js';
 import {createMixamoCharacterSystem} from '/mixamo-character.js';
 import {createSportsSystem} from '/sports.js';
 import {createAtmosphereSystem} from '/atmosphere.js';
@@ -69,7 +69,21 @@ export function makeScene(T, root, onEvent = () => {}){
   const fpvViewmodel=createFpvViewmodel(T,specialFactory);
   const itemCombat=createItemCombat(T,scene,{
     triggerAudio: name => audio.trigger(name),
-    onHit: info => onEvent({ type: 'combat-hit', ...info })
+    onHit: info => {
+      onEvent({ type: 'combat-hit', ...info });
+      if(info.kind === 'ak47' && info.hitPlayerId){
+        onEvent({ type: 'ak-hit-player', targetId: info.hitPlayerId, damage: 18, hitPoint: info.hitPoint });
+      }
+    },
+    onExplosion: info => {
+      onEvent({
+        type: 'tank-explosion',
+        pos: info.pos,
+        radius: info.radius ?? 5.5,
+        shooterId: info.shooterId ?? null,
+        remote: Boolean(info.remote)
+      });
+    }
   });
   const mixamoSystem=createMixamoCharacterSystem(T);
   let avatarStyle='mixamo';
@@ -2191,9 +2205,38 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
   // =========================================================================
   batchStaticBoxes(scene,true);
   for(const parent of [gateLeft,gateRight,guardHouse,clockTower,fountainGroup])batchStaticBoxes(parent);
+  const buildingLayerEntries = Object.entries(buildingLayers);
   const buildingLayerSet = new Set();
-  for(const b of Object.values(buildingLayers)){ b.floors.forEach(fg => buildingLayerSet.add(fg)); buildingLayerSet.add(b.roof); }
+  for(const [, b] of buildingLayerEntries){ b.floors.forEach(fg => buildingLayerSet.add(fg)); buildingLayerSet.add(b.roof); }
   const staticCampusNodes = scene.children.filter(obj => !preWorldObjects.has(obj) && !buildingLayerSet.has(obj) && obj !== liveBoardMesh);
+  const dynamicNodes = new Set([
+    gateLeft, gateRight, parkingPanel, roofFlag, rippleRing, liveBoardMesh,
+    ...gateFlags.map(f => f.group),
+    ...memFlags,
+    ...ceilingFans,
+    ...fountainDrops.map(d => d.mesh),
+    ...incenseSmoke.map(s => s.mesh),
+    ...clockHands.flatMap(c => [c.hPivot, c.mPivot, c.sPivot])
+  ]);
+  const freezeStaticTransforms = obj => {
+    if(!obj || dynamicNodes.has(obj)) return;
+    obj.matrixAutoUpdate = false;
+    for(let i = 0; i < obj.children.length; i++){
+      freezeStaticTransforms(obj.children[i]);
+    }
+  };
+  for(const [, b] of buildingLayerEntries){
+    for(const fg of b.floors){
+      fg.updateMatrixWorld(true);
+      freezeStaticTransforms(fg);
+    }
+    b.roof.updateMatrixWorld(true);
+    freezeStaticTransforms(b.roof);
+  }
+  for(const node of staticCampusNodes){
+    node.updateMatrixWorld(true);
+    freezeStaticTransforms(node);
+  }
   const nonSolidSet = new Set([waterDisc, rippleRing, ...fountainDrops.map(d => d.mesh), ...incenseSmoke.map(s => s.mesh)]);
   const worldMeshes = [];
   const collectSolidMeshes = rootObj => {
@@ -2213,6 +2256,11 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
   staticCampusNodes.forEach(collectSolidMeshes);
   collectSolidMeshes(liveBoardMesh);
   let lastSplatOnly = false;
+  let worldVersion = 0;
+  let lastCutawayKey = '';
+  let lastClockDateAt = -1;
+  let cachedClockDate = new Date();
+  let localPreviewAvatar = null;
   const sports = createSportsSystem(T, scene, makeCanvasTex, onEvent);
   const atmosphere = createAtmosphereSystem(T, scene, {
     sun, hemi, fillLight, makeCanvasTex, mobile,
@@ -2700,13 +2748,16 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
       }
       for(const actor of people.values()){
         if(!actor.mixamo){
-          const lookObj = actor.look ? JSON.parse(actor.look) : {};
-          actor.mixamo = mixamoSystem.createInstance(lookObj || {});
+          const lookObj = actor.outfit || {};
+          actor.mixamo = mixamoSystem.createInstance(lookObj);
           actor.mixamo.group.visible = false;
           actor.bikeTilt.add(actor.mixamo.group);
         }
       }
       return {ok:true, style:'mixamo', message:'Đã bật nhân vật Mixamo 3D Rigged.'};
+    },
+    setLocalPreviewAvatar(avatar){
+      localPreviewAvatar = avatar ? { ...avatar } : null;
     },
     setRoomBoard(rm, text){ rm.boardText = text; renderLiveBoard(rm); },
     showHunt,
@@ -2776,7 +2827,11 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
       for(let i = 0; i < memFlags.length; i++) memFlags[i].rotation.y = Math.sin(t*3.6 + i) * 0.18;
       for(let i = 0; i < ceilingFans.length; i++) ceilingFans[i].rotation.y += dt * 5.5;
 
-      const now = new Date();
+      if(lastClockDateAt < 0 || t - lastClockDateAt >= 1.0 || t < lastClockDateAt){
+        lastClockDateAt = t;
+        cachedClockDate = new Date();
+      }
+      const now = cachedClockDate;
       const tm = atmosphere.getTimeMode();
       const hVal = tm==='morning' ? 8.5 : tm==='sunset' ? 17.75 : tm==='night' ? 20.5 : (now.getHours() + now.getMinutes()/60 + now.getSeconds()/3600);
       const hAng = -(hVal % 12) * Math.PI/6;
@@ -2806,10 +2861,18 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
       // Cutaway thông minh & chế độ "Chỉ 3DGS" (ẩn khối nhà thủ công khi chỉ xem 3DGS)
       const splatOnly = splatWanted === 'splat' && quality !== 'low' && splatLayer.getStatus().loaded;
       const cut = (!first && self) ? getCutaway(self.x, self.z, self.y ?? 0) : null;
-      for(const [bName, bData] of Object.entries(buildingLayers)){
+      const cutawayKey = `${splatOnly ? 1 : 0}|${cut ? `${cut.building}:${cut.floor}` : ''}`;
+      if(cutawayKey !== lastCutawayKey){
+        lastCutawayKey = cutawayKey;
+        worldVersion++;
+      }
+      for(let i = 0; i < buildingLayerEntries.length; i++){
+        const [bName, bData] = buildingLayerEntries[i];
         const active = cut && cut.building === bName;
         bData.roof.visible = !splatOnly && !active;
-        bData.floors.forEach((fg, idx)=>{ fg.visible = !splatOnly && (!active || idx <= cut.floor); });
+        for(let idx = 0; idx < bData.floors.length; idx++){
+          bData.floors[idx].visible = !splatOnly && (!active || idx <= cut.floor);
+        }
       }
       if(splatOnly !== lastSplatOnly){
         lastSplatOnly = splatOnly;
@@ -2836,7 +2899,7 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
       realSky.update(realism,quality,skyFrame,t,lite);
       campusShader.update(realism,quality,atmosphere.getWeather(),dt,lite,t);
 
-      itemCombat.update(dt, t, worldMeshes, getGroundY);
+      itemCombat.update(dt, t, worldMeshes, getGroundY, worldVersion);
       itemCombat.getShakeOffset(shakeVec);
       if(first && self){
         const seat=self.seated?findOccupiedSeat(self.x,self.z,self.y??0):null;
@@ -2856,27 +2919,52 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
       const present = new Set();
       for(const p of players){
         present.add(p.id);
+        const isMe = p.id === myId;
+        const effectiveAvatar = (isMe && localPreviewAvatar) ? localPreviewAvatar : p.avatar;
+        const nextKey = getAvatarKey(effectiveAvatar);
+        const nextGender = effectiveAvatar?.gender === 'female' ? 'female' : 'male';
         let actor = people.get(p.id);
-        if(actor?.look !== JSON.stringify(p.avatar ?? null)){
-          if(actor){
+        if(!actor){
+          const spawnPlayer = (effectiveAvatar !== p.avatar) ? { ...p, avatar: effectiveAvatar } : p;
+          actor = createCharacter(T, spawnPlayer, root, scene, mixamoSystem, specialFactory);
+          actor.avatarKey = nextKey;
+          people.set(p.id, actor);
+        } else if(actor.avatarKey !== nextKey){
+          if((actor.outfit?.gender || 'male') !== nextGender){
             scene.remove(actor.body);
             actor.label.remove();
             if(actor.mixamo) mixamoSystem.disposeInstance(actor.mixamo);
+            const spawnPlayer = (effectiveAvatar !== p.avatar) ? { ...p, avatar: effectiveAvatar } : p;
+            actor = createCharacter(T, spawnPlayer, root, scene, mixamoSystem, specialFactory);
+            actor.avatarKey = nextKey;
+            people.set(p.id, actor);
+          } else {
+            updateCharacterAppearance(actor, effectiveAvatar, mixamoSystem);
           }
-          actor = createCharacter(T, p, root, scene, mixamoSystem, specialFactory);
-          actor.look = JSON.stringify(p.avatar ?? null);
-          people.set(p.id, actor);
         }
-        // Giải mã tầng và độ cao ghế của người chơi khác
-        if(p.id !== myId && p.y === undefined){
-          const mFloor = /^f([0-3])_/.exec(p.map ?? '');
-          const fIdx = mFloor ? Number(mFloor[1]) : 0;
-          const baseY = getGroundY(p.x, p.z, fIdx * FLOOR_H);
-          const rSeat = p.seated ? findOccupiedSeat(p.x, p.z, baseY) : null;
-          p.y = (rSeat && Math.hypot(rSeat.x - p.x, rSeat.z - p.z) < 0.8) ? rSeat.y : baseY;
+        // Giải mã tầng và độ cao ghế của người chơi khác (chỉ tính khi tọa độ/map/seated thay đổi)
+        let playerInput = p;
+        if(!isMe && p.y === undefined){
+          if(actor.lastPx !== p.x || actor.lastPz !== p.z || actor.lastPmap !== p.map || actor.lastPseated !== p.seated){
+            actor.lastPx = p.x;
+            actor.lastPz = p.z;
+            actor.lastPmap = p.map;
+            actor.lastPseated = p.seated;
+            const mFloor = /^f([0-3])_/.exec(p.map ?? '');
+            const fIdx = mFloor ? Number(mFloor[1]) : 0;
+            const baseY = getGroundY(p.x, p.z, fIdx * FLOOR_H);
+            const rSeat = p.seated ? findOccupiedSeat(p.x, p.z, baseY) : null;
+            actor.resolvedY = (rSeat && Math.hypot(rSeat.x - p.x, rSeat.z - p.z) < 0.8) ? rSeat.y : baseY;
+          }
+          if(actor.resolvedY !== undefined){
+            playerInput = { ...p, y: actor.resolvedY };
+          }
         }
-        updateCharacter(actor, p, {
-          isMe: p.id === myId,
+        if(effectiveAvatar !== p.avatar){
+          playerInput = playerInput === p ? { ...p, avatar: effectiveAvatar } : { ...playerInput, avatar: effectiveAvatar };
+        }
+        updateCharacter(actor, playerInput, {
+          isMe,
           first, dt, t, camera, projected,
           findSeat:findOccupiedSeat,
           getSurfaceY: getGroundY,
@@ -2885,7 +2973,11 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
           avatarStyle,
           mixamoSystem,
           specialFactory,
-          T
+          T,
+          turnRate: playerInput.turnRate,
+          accel: playerInput.accel,
+          viewWidth,
+          viewHeight
         });
       }
       for(const [id, a] of people) if(!present.has(id)){
@@ -2939,7 +3031,7 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
       fpvViewmodel.syncLighting(skyFrame, sun.position);
       fpvViewmodel.update({
         first,
-        avatar: self?.avatar,
+        avatar: localPreviewAvatar || self?.avatar,
         held: self?.held ?? null,
         foodKind: self?.selectedFood ?? null,
         vehicle: selfVehicle,

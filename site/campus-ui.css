@@ -253,9 +253,136 @@ button:disabled{opacity:.5;box-shadow:none}
 .admin-check{display:inline-grid;place-items:center;width:1.35em;height:1.35em;background:#139fe2;color:white;
   font-style:normal;clip-path:polygon(50% 0,63% 12%,82% 8%,88% 27%,100% 38%,92% 52%,97% 72%,80% 79%,70% 98%,53% 90%,36% 100%,26% 83%,7% 80%,10% 61%,0 47%,12% 34%,13% 16%,34% 14%)}
 #profile-dialog .profile-identity h3>.admin-chip{margin-left:.55em;font-size:clamp(.64rem,2.2vw,.9rem)}
-.nameplate:has(.admin-chip:not([hidden])){display:flex;align-items:center;gap:3px;max-width:165px}
+.nameplate:has(.admin-chip:not([hidden])){display:flex;flex-wrap:wrap;align-items:center;gap:3px;max-width:165px}
 .nameplate>.admin-chip{display:inline-flex;flex:none;font-size:.86em}
-.nameplate:has(.admin-chip:not([hidden]))>span:first-child{min-width:0}
+.nameplate:has(.admin-chip:not([hidden]))>span:first-child{min-width:0;flex:1 1 auto}
+
+/* ============================================================================
+ * Liên Quân + Roblox Hybrid HP HUD & Overhead HP Bars
+ * ========================================================================== */
+.nameplate .hp-overhead{
+  position:relative;flex:1 0 100%;width:100%;min-width:64px;height:5px;margin-top:2px;
+  border-radius:999px;overflow:hidden;
+  background:rgba(12,20,34,.86);border:1px solid rgba(255,255,255,.22);
+  box-shadow:inset 0 1px 2px rgba(0,0,0,.6);
+  opacity:1;transition:opacity .26s ease,height .22s ease,margin-top .22s ease,border-width .22s ease;
+}
+.nameplate .hp-overhead.is-full{
+  opacity:0;height:0;margin-top:0;border-width:0;pointer-events:none;
+}
+.nameplate .hp-overhead-trail{
+  position:absolute;inset:0 auto 0 0;width:100%;
+  background:linear-gradient(90deg,#ffffff,#f7b731 65%,#f39c12);
+}
+.nameplate .hp-overhead-fill{
+  position:absolute;inset:0 auto 0 0;width:100%;
+  background:linear-gradient(180deg,#5eead4 0%,#2ecc71 45%,#1e9e54 100%);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.35);
+  transition:width .1s ease-out,background-color .18s ease;
+}
+.nameplate .hp-overhead-ticks{
+  position:absolute;inset:0;display:grid;grid-template-columns:repeat(5,1fr);pointer-events:none;
+}
+.nameplate .hp-overhead-ticks i{
+  display:block;border-right:1px solid rgba(10,16,28,.55);
+}
+.nameplate .hp-overhead-ticks i:last-child{border-right:0}
+
+#player-hp-hud{
+  position:absolute;left:50%;bottom:164px;transform:translateX(-50%);
+  z-index:6;width:min(310px,calc(100% - 28px));padding:7px 11px 8px;
+  border-radius:11px;
+  background:linear-gradient(180deg,rgba(20,34,54,.92),rgba(10,18,32,.92));
+  border:1px solid rgba(154,196,232,.46);
+  box-shadow:inset 0 1px 0 rgba(220,238,255,.22),0 8px 22px rgba(4,10,24,.52);
+  color:#f7faff;pointer-events:none;
+  font:700 .78rem/1.2 var(--campus-font,Arial,system-ui,sans-serif);
+  opacity:1;transition:opacity .28s ease,transform .28s ease;
+}
+#player-hp-hud.hp-hidden{
+  opacity:0;transform:translate(-50%,10px);
+}
+#player-hp-hud .hp-hud-head{
+  display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;
+  font-size:.73rem;letter-spacing:.04em;color:#d6e8f8;
+}
+#player-hp-hud .hp-hud-label{
+  display:inline-flex;align-items:center;gap:4px;color:#ffe69b;font-weight:850;
+}
+#player-hp-hud #player-hp-text{
+  font-variant-numeric:tabular-nums;color:#ffffff;
+}
+#player-hp-hud .hp-bar-track{
+  position:relative;height:13px;border-radius:7px;overflow:hidden;
+  background:linear-gradient(180deg,#09101c,#111d2e);
+  border:1px solid rgba(255,255,255,.2);
+  box-shadow:inset 0 2px 4px rgba(0,0,0,.65);
+}
+#player-hp-hud .trail{
+  position:absolute;inset:0 auto 0 0;width:100%;
+  background:linear-gradient(90deg,#ffffff 0%,#ffe082 48%,#f59e0b 100%);
+  box-shadow:0 0 8px rgba(251,191,36,.45);
+}
+#player-hp-hud .fill{
+  position:absolute;inset:0 auto 0 0;width:100%;
+  background-color:#2ecc71;
+  background-image:linear-gradient(180deg,rgba(255,255,255,.32) 0%,rgba(255,255,255,0) 48%,rgba(0,0,0,.22) 100%);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.38);
+  transition:width .1s ease-out,background-color .18s ease;
+}
+#player-hp-hud .ticks{
+  position:absolute;inset:0;display:grid;grid-template-columns:repeat(5,1fr);pointer-events:none;
+}
+#player-hp-hud .ticks .hp-tick{
+  display:block;border-right:1.5px solid rgba(8,14,26,.65);
+}
+#player-hp-hud .ticks .hp-tick:last-child{border-right:0}
+
+#hp-popups{
+  position:absolute;left:50%;bottom:212px;transform:translateX(-50%);
+  z-index:7;pointer-events:none;display:grid;justify-items:center;gap:2px;
+}
+.hp-popup{
+  font:900 1.05rem/1 var(--campus-font,Arial,system-ui,sans-serif);
+  letter-spacing:.02em;text-shadow:0 2px 6px rgba(0,0,0,.85);
+}
+.hp-popup.damage{color:#ff6b6b}
+.hp-popup.heal{color:#4ade80}
+
+#hp-damage-vignette{
+  position:absolute;inset:0;z-index:5;pointer-events:none;opacity:0;
+  background:radial-gradient(circle at center,transparent 52%,rgba(231,76,60,.55) 100%);
+  transition:opacity .18s ease-out;
+}
+#hp-damage-vignette.active{opacity:1}
+
+#ko-overlay{
+  position:absolute;inset:0;z-index:9;display:grid;place-items:center;
+  background:rgba(9,13,24,.74);backdrop-filter:blur(4px);
+  color:#fff5f5;text-align:center;padding:16px;
+}
+#ko-overlay .ko-card{
+  max-width:min(340px,100%);padding:18px 26px;border-radius:16px;
+  background:linear-gradient(160deg,rgba(36,16,24,.95),rgba(18,12,22,.96));
+  border:1px solid rgba(231,76,60,.7);
+  box-shadow:0 14px 36px rgba(0,0,0,.65);
+}
+#ko-overlay h2{margin:0 0 6px;font:900 1.3rem/1.2 var(--campus-font,Arial,system-ui,sans-serif);color:#ff7675}
+#ko-overlay p{margin:0;font:600 .9rem/1.4 var(--campus-font,Arial,system-ui,sans-serif);color:#f4e9e9}
+
+@media(pointer:coarse),(max-width:760px){
+  #player-hp-hud{
+    bottom:calc(var(--touch-bottom,9px) + 186px);
+    width:min(256px,calc(100% - 24px));
+    padding:5px 9px 6px;
+  }
+  #player-hp-hud .hp-bar-track{height:10px}
+  #hp-popups{bottom:calc(var(--touch-bottom,9px) + 230px)}
+}
+@media(orientation:landscape) and (max-height:510px) and (pointer:coarse){
+  #player-hp-hud{bottom:calc(var(--touch-bottom,9px) + 166px);width:min(230px,calc(100% - 280px))}
+  #hp-popups{bottom:calc(var(--touch-bottom,9px) + 206px)}
+}
 .splat-calibrate{position:absolute;z-index:8;right:12px;bottom:108px;width:248px;padding:9px 10px;border-radius:8px;
   background:#0f2033eb;color:#f5ebd2;border:1px solid #7d9ab8;box-shadow:0 4px 16px #07132480;
   font:600 .74rem/1.3 var(--campus-font, Arial, system-ui, sans-serif);display:grid;gap:5px}

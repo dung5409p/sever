@@ -57,7 +57,11 @@ const COMMAND_SPECS = [
   { name: '3dgs', hasArgs: true, desc: '/3dgs <hybrid|splat|off> — Đổi chế độ lớp ảnh 3DGS' },
   { name: 'quality', hasArgs: true, desc: '/quality <high|medium|low> — Đổi chất lượng đồ họa' },
   { name: 'avatar', hasArgs: true, desc: '/avatar <mixamo|classic> — Đổi kiểu nhân vật 3D' },
+  { name: 'outfit', hasArgs: false, desc: '/outfit (alias /wardrobe) — Mở tủ trang phục tùy chỉnh đồng phục, màu & phụ kiện' },
   { name: 'emote', hasArgs: true, desc: '/emote <wave|dance|meditate|stop> — Thực hiện hoặc dừng biểu cảm' },
+  { name: 'hp', hasArgs: true, desc: '/hp <1..100> — Đặt lượng máu hiện tại (1..100)' },
+  { name: 'damage', hasArgs: true, desc: '/damage <1..100> — Tự gây sát thương để thử thanh máu' },
+  { name: 'heal', hasArgs: true, desc: '/heal [1..100] — Hồi máu (mặc định hồi đầy 100 HP)' },
   { name: 'bike', hasArgs: true, desc: '/bike [on|off] — Lấy hoặc cất xe đạp' },
   { name: 'give', hasArgs: true, desc: '/give <bread|rice|tea|ak47|lighter|lambo|tank|all> [số lượng] — Nhận đồ ăn hoặc trang bị 3D đặc biệt' },
   { name: 'arsenal', hasArgs: false, desc: '/arsenal — Mở khóa toàn bộ 4 trang bị 3D (tương đương /give all)' },
@@ -833,6 +837,62 @@ export function setupCommandConsole(ctx = {}) {
             return `${i + 1}. ${p.name} [${p.role}] · (${x}, ${y}, ${z}) · ${p.map}`;
           }).join('\n');
           log(`Đang online (${list.length}):\n${formatted}`, 'info');
+          return true;
+        }
+
+        case 'outfit':
+        case 'wardrobe':
+        case 'trangphuc': {
+          if (!ensureEntered()) return false;
+          if (!ctx.openWardrobe) {
+            log('Chức năng tủ trang phục chưa sẵn sàng.', 'warn');
+            return false;
+          }
+          close();
+          ctx.openWardrobe();
+          log('Đã mở tủ trang phục.', 'ok');
+          return true;
+        }
+
+        case 'hp': {
+          if (!ensureEntered()) return false;
+          const amount = Number(args[0]);
+          if (!Number.isFinite(amount) || amount < 1 || amount > 100) {
+            log('Cú pháp: /hp <1..100>', 'err');
+            return false;
+          }
+          const res = await callApi('cmd', { action: 'hp', amount: Math.round(amount) });
+          if (res?.hp !== undefined) ctx.setHp?.(res.hp, res.maxHp, { source: 'cmd' });
+          log(res?.message || `Đã đặt máu: ${res?.hp ?? Math.round(amount)}/${res?.maxHp ?? 100} HP.`, 'ok');
+          return true;
+        }
+
+        case 'damage': {
+          if (!ensureEntered()) return false;
+          const amount = Number(args[0]);
+          if (!Number.isFinite(amount) || amount < 1 || amount > 100) {
+            log('Cú pháp: /damage <1..100>', 'err');
+            return false;
+          }
+          const res = await callApi('cmd', { action: 'damage', amount: Math.round(amount) });
+          if (res?.hp !== undefined) ctx.setHp?.(res.hp, res.maxHp, { source: 'cmd' });
+          log(res?.message || `Đã nhận ${Math.round(amount)} sát thương (còn ${res?.hp ?? '?'}/${res?.maxHp ?? 100} HP).`, 'ok');
+          return true;
+        }
+
+        case 'heal': {
+          if (!ensureEntered()) return false;
+          let amount = 100;
+          if (args.length) {
+            amount = Number(args[0]);
+            if (!Number.isFinite(amount) || amount < 1 || amount > 100) {
+              log('Cú pháp: /heal [1..100]', 'err');
+              return false;
+            }
+          }
+          const res = await callApi('cmd', { action: 'heal', amount: Math.round(amount) });
+          if (res?.hp !== undefined) ctx.setHp?.(res.hp, res.maxHp, { source: 'cmd' });
+          log(res?.message || `Đã hồi máu (hiện tại ${res?.hp ?? 100}/${res?.maxHp ?? 100} HP).`, 'ok');
           return true;
         }
 

@@ -927,7 +927,7 @@ export function createSplatLayer(T, renderer, scene) {
   }
 
   function update(camera) {
-    if (disposed || !loaded || mode === 'off' || !camera || !splatMat) return;
+    if (mode === 'off' || !loaded || disposed || !camera || !splatMat) return;
 
     renderer.getDrawingBufferSize(tmpViewport);
     if (tmpViewport.x > 0 && tmpViewport.y > 0) {
@@ -950,15 +950,13 @@ export function createSplatLayer(T, renderer, scene) {
     tmpDir.set(kx / len, ky / len, kz / len);
 
     const dirDot = tmpDir.dot(lastSortDir);
-    const camMovedSq = camera.position.distanceToSquared(lastCamPos);
-    const needsSort = sortDirty || dirDot < 0.9993 || (!isOrtho && camMovedSq > 0.35);
+    const distSq = camera.position.distanceToSquared(lastCamPos);
+    if (!sortDirty && dirDot > 0.9994 && distSq < 0.04) return;
 
-    if (needsSort) {
-      sortDirty = false;
-      lastSortDir.copy(tmpDir);
-      lastCamPos.copy(camera.position);
-      dispatchSort(kx, ky, kz);
-    }
+    sortDirty = false;
+    lastSortDir.copy(tmpDir);
+    lastCamPos.copy(camera.position);
+    dispatchSort(kx, ky, kz);
   }
 
   function dispose() {

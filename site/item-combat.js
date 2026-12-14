@@ -83,9 +83,10 @@ function getPlayerPosAndVehicle(entry) {
   return null;
 }
 
-export function createItemCombat(T, scene, { triggerAudio, onHit } = {}) {
+export function createItemCombat(T, scene, { triggerAudio, onHit, onExplosion } = {}) {
   const emitAudio = typeof triggerAudio === 'function' ? triggerAudio : () => {};
   const notifyHit = typeof onHit === 'function' ? onHit : () => {};
+  const notifyExplosion = typeof onExplosion === 'function' ? onExplosion : null;
 
   const combatGroup = new T.Group();
   combatGroup.name = 'item_combat_fx';
@@ -423,7 +424,7 @@ export function createItemCombat(T, scene, { triggerAudio, onHit } = {}) {
   }
   let explosionCursor = 0;
 
-  function detonateTankShell(impactPos, shooterId, remote) {
+  function detonateShell(impactPos, shooterId, remote) {
     const ex = explosionPool[explosionCursor];
     explosionCursor = (explosionCursor + 1) % MAX_EXPLOSIONS;
     ex.active = true;
@@ -491,22 +492,104 @@ export function createItemCombat(T, scene, { triggerAudio, onHit } = {}) {
       shooterId: shooterId ?? null,
       remote: !!remote
     });
+    if (notifyExplosion) {
+      notifyExplosion({
+        pos: { x: impactPos.x, y: impactPos.y, z: impactPos.z },
+        radius: 5.5,
+        shooterId: shooterId ?? null,
+        remote: !!remote
+      });
+    }
   }
 
   // ---------------------------------------------------------------------------
-  // Raycast Helper against worldMeshes (skipping sky/water/sprites/non-meshes)
+  // Raycast Helper against worldMeshes with lazy AABB broad-phase cache
   // ---------------------------------------------------------------------------
+  const worldRaycastEntries = [];
+  const hitScratch = [];
+  let cachedWorldVersion = undefined;
+  let pendingWorldVersion = undefined;
+  let cachedWorldMeshesRef = null;
+  let cachedWorldLength = -1;
+  let cachedFirstMesh = null;
+  let cachedLastMesh = null;
+
+  function ensureWorldRaycastCache(worldMeshes, worldVersion = pendingWorldVersion) {
+    if (!Array.isArray(worldMeshes) || worldMeshes.length === 0) {
+      worldRaycastEntries.length = 0;
+      cachedWorldMeshesRef = worldMeshes || null;
+      cachedWorldLength = 0;
+      cachedFirstMesh = null;
+      cachedLastMesh = null;
+      if (worldVersion !== undefined) cachedWorldVersion = worldVersion;
+      return;
+    }
+
+    const len = worldMeshes.length;
+    const first = worldMeshes[0] ?? null;
+    const last = worldMeshes[len - 1] ?? null;
+    const versionChanged = worldVersion !== undefined && worldVersion !== cachedWorldVersion;
+    const arrayChanged = worldMeshes !== cachedWorldMeshesRef ||
+      len !== cachedWorldLength ||
+      first !== cachedFirstMesh ||
+      last !== cachedLastMesh;
+
+    if (!versionChanged && !arrayChanged) return;
+
+    cachedWorldMeshesRef = worldMeshes;
+    cachedWorldLength = len;
+    cachedFirstMesh = first;
+    cachedLastMesh = last;
+    if (worldVersion !== undefined) cachedWorldVersion = worldVersion;
+
+    let entryIdx = 0;
+    for (let i = 0; i < len; i++) {
+      const mesh = worldMeshes[i];
+      if (!mesh || !mesh.isMesh || mesh.isSprite || mesh.isPoints || mesh.isLine) continue;
+      if (mesh.userData?.noRaycast || mesh.userData?.isSky || mesh.userData?.isWater) continue;
+      if (mesh.name && SKIP_NAME_RE.test(mesh.name)) continue;
+
+      let entry = worldRaycastEntries[entryIdx];
+      if (!entry) {
+        entry = { mesh, box: new T.Box3() };
+        worldRaycastEntries.push(entry);
+      } else {
+        entry.mesh = mesh;
+      }
+      mesh.updateWorldMatrix(true, false);
+      entry.box.setFromObject(mesh);
+      entryIdx++;
+    }
+    worldRaycastEntries.length = entryIdx;
+  }
+
   function raycastWorld(orig, dir, maxDist, worldMeshes) {
     if (!Array.isArray(worldMeshes) || worldMeshes.length === 0) return null;
+    ensureWorldRaycastCache(worldMeshes);
+    if (worldRaycastEntries.length === 0) return null;
+
     raycaster.set(orig, dir);
     raycaster.near = 0.05;
     raycaster.far = maxDist;
-    const hits = raycaster.intersectObjects(worldMeshes, false);
-    for (let i = 0; i < hits.length; i++) {
-      const h = hits[i];
-      if (isRaycastableMesh(h.object, combatGroup)) return h;
+
+    let closest = null;
+    let closestDist = maxDist;
+    for (let i = 0; i < worldRaycastEntries.length; i++) {
+      const entry = worldRaycastEntries[i];
+      if (!raycaster.ray.intersectsBox(entry.box)) continue;
+      if (!isRaycastableMesh(entry.mesh, combatGroup)) continue;
+      hitScratch.length = 0;
+      raycaster.intersectObject(entry.mesh, false, hitScratch);
+      for (let j = 0; j < hitScratch.length; j++) {
+        const h = hitScratch[j];
+        if (h.distance < closestDist) {
+          closestDist = h.distance;
+          closest = h;
+          raycaster.far = closestDist;
+        }
+      }
     }
-    return null;
+    return closest;
   }
 
   // ---------------------------------------------------------------------------
@@ -814,7 +897,8 @@ export function createItemCombat(T, scene, { triggerAudio, onHit } = {}) {
     }
   }
 
-  function update(dt, t, worldMeshes, getGroundY) {
+  function update(dt, t, worldMeshes, getGroundY, worldVersion) {
+    if (worldVersion !== undefined) pendingWorldVersion = worldVersion;
     const safeDt = Math.max(0, Math.min(0.05, Number.isFinite(dt) ? dt : 0.016));
     shakeClock = Number.isFinite(t) ? t : shakeClock + safeDt;
     shakeAmp = Math.max(0, shakeAmp * Math.exp(-9.5 * safeDt) - safeDt * 0.02);
@@ -947,7 +1031,7 @@ export function createItemCombat(T, scene, { triggerAudio, onHit } = {}) {
       if (hitPos) {
         s.active = false;
         s.group.visible = false;
-        detonateTankShell(hitPos, s.shooterId, s.remote);
+        detonateShell(hitPos, s.shooterId, s.remote);
         continue;
       }
 

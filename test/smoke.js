@@ -205,6 +205,69 @@ try{
   await assert.rejects(s1.api('cmd', {action:'money', amount:-1}), e => e.status === 400);
   ok('/api/cmd (money, give bread/ak47/lambo/all, move sync, players, notice)');
 
+  // Trang phục mở rộng + SSE event: avatar + tương thích ngược 5 trường
+  const avCtrl = new AbortController();
+  const avSse = await fetch(BASE + '/api/live-positions', {headers:{cookie:s2.cookie}, signal:avCtrl.signal});
+  const avReader = avSse.body.getReader(); let avBuf = '';
+  const gotAvatar = (async () => {
+    for(;;){
+      const {value, done} = await avReader.read(); if(done) return null;
+      avBuf += new TextDecoder().decode(value);
+      const m = avBuf.match(/event: avatar\ndata: (.+)\n/);
+      if(m) return JSON.parse(m[1]);
+    }
+  })();
+  await wait(80);
+  const extLook = {
+    gender:'male', uniform:'hoodie', hair:'short', skin:'light', hairColor:'dark',
+    topColor:'#1e40af', bottomColor:'#111827', accessory:'headphones'
+  };
+  const extAvRes = await s1.api('avatar', extLook);
+  assert.deepEqual(extAvRes.profile.avatar, extLook);
+  const avEvt = await Promise.race([gotAvatar, wait(2000).then(() => null)]);
+  avCtrl.abort();
+  assert.equal(avEvt?.id, s1id);
+  assert.deepEqual(avEvt?.avatar, extLook);
+  await assert.rejects(s1.api('avatar', {...extLook, topColor:'blue'}), e => e.status === 400);
+  await assert.rejects(s1.api('avatar', {...extLook, accessory:'wings'}), e => e.status === 400);
+  const legacyLook = {gender:'male', uniform:'shirt', hair:'short', skin:'light', hairColor:'dark'};
+  const legAvRes = await s1.api('avatar', legacyLook);
+  assert.equal(legAvRes.profile.avatar.uniform, 'shirt');
+  assert.equal(legAvRes.profile.avatar.accessory, 'none');
+  ok('POST /api/avatar mở rộng + SSE avatar + tương thích ngược 5 trường');
+
+  // Hệ thống HP: /api/damage, /api/heal, /api/respawn, SSE event: hp, /api/cmd hp/damage/heal
+  const hpCtrl = new AbortController();
+  const hpSse = await fetch(BASE + '/api/live-positions', {headers:{cookie:s2.cookie}, signal:hpCtrl.signal});
+  const hpReader = hpSse.body.getReader(); let hpBuf = '';
+  const gotHp = (async () => {
+    for(;;){
+      const {value, done} = await hpReader.read(); if(done) return null;
+      hpBuf += new TextDecoder().decode(value);
+      const m = hpBuf.match(/event: hp\ndata: (.+)\n/);
+      if(m) return JSON.parse(m[1]);
+    }
+  })();
+  await wait(80);
+  const dmgRes = await s1.api('damage', {amount:40, source:'ak47'});
+  assert.equal(dmgRes.hp, 60); assert.equal(dmgRes.maxHp, 100);
+  const hpEvt = await Promise.race([gotHp, wait(2000).then(() => null)]);
+  hpCtrl.abort();
+  assert.equal(hpEvt?.id, s1id); assert.equal(hpEvt?.hp, 60); assert.equal(hpEvt?.delta, -40);
+  const healRes = await s1.api('heal', {amount:20, source:'test'});
+  assert.equal(healRes.hp, 80); assert.equal(healRes.maxHp, 100);
+  const respRes = await s1.api('respawn', {});
+  assert.equal(respRes.hp, 100); assert.equal(respRes.maxHp, 100);
+  await assert.rejects(s1.api('damage', {amount:0}), e => e.status === 400);
+  await assert.rejects(s1.api('damage', {amount:101}), e => e.status === 400);
+  await assert.rejects(s1.api('heal', {amount:-5}), e => e.status === 400);
+  assert.equal((await s1.api('cmd', {action:'hp', amount:50})).hp, 50);
+  assert.equal((await s1.api('shop', {action:'eat', item:'bread'})).hp, 75);
+  assert.equal((await s1.api('cmd', {action:'damage', amount:15})).hp, 60);
+  assert.equal((await s1.api('cmd', {action:'heal', amount:10})).hp, 70);
+  assert.equal((await s1.api('cmd', {action:'heal'})).hp, 100);
+  ok('HP API (/api/damage, /api/heal, /api/respawn, SSE hp, /api/cmd hp/damage/heal)');
+
   // Cầu lông: s1 phía Bắc, s2 phía Nam
   await s1.api('move', {x:-16.5, y:0, z:-53, map:'f0_badminton'});
   await s2.api('move', {x:-16.5, y:0, z:-49, map:'f0_badminton'});
@@ -263,6 +326,7 @@ try{
   assert.equal(page.status, 200);
   assert.equal((await fetch(BASE + '/fpv-viewmodel.js')).status, 200);
   assert.equal((await fetch(BASE + '/item-combat.js')).status, 200);
+  assert.equal((await fetch(BASE + '/hp-system.js')).status, 200);
   assert.equal((await fetch(BASE + '/mock-server.cjs')).status, 404);
 
   const manifestPath = path.join(ROOT, 'site', 'assets', 'models', 'manifest.json');

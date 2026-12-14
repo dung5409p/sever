@@ -10,7 +10,7 @@
 //   - Tank gunner view ('tank') armored viewport frame + 120mm cannon recoil
 // =============================================================================
 
-import { avatarDefaults, skinTones } from '/student.js';
+import { avatarDefaults, skinTones, normalizeAvatar } from '/student.js';
 import { LAMBO_COLORS } from '/special-items.js';
 
 const BASE_FOV = 58;
@@ -24,18 +24,49 @@ function damp(cur, target, lambda, dt) {
   return cur + (target - cur) * (1 - Math.exp(-lambda * dt));
 }
 
+function validHex(v) {
+  return typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v.trim()) ? v.trim().toLowerCase() : '';
+}
+
+function shadeHex(hex, amt) {
+  const h = validHex(hex);
+  if (!h) return hex;
+  const n = parseInt(h.slice(1), 16);
+  const f = c => Math.max(0, Math.min(255, Math.round(c + (amt >= 0 ? (255 - c) * amt : c * amt))));
+  const r = f((n >> 16) & 255), g = f((n >> 8) & 255), b = f(n & 255);
+  return '#' + ((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1);
+}
+
 function resolveSkinHex(skin) {
   return skinTones[skin] || skinTones[avatarDefaults.skin] || '#ffd9c3';
 }
 
-function resolveUniformStyle(uniform) {
+function resolveUniformStyle(uniform, topColor = '') {
+  const tc = validHex(topColor);
   if (uniform === 'jacket') {
-    return { sleeve: '#f2f4f7', cuff: '#7a1f35', stripe: '#7a1f35', hasStripe: true };
+    const sleeve = tc || '#f2f4f7';
+    const trim = tc ? shadeHex(tc, -0.30) : '#7a1f35';
+    return { sleeve, cuff: trim, stripe: tc ? '#f2f4f7' : '#7a1f35', hasStripe: true };
   }
   if (uniform === 'sport') {
-    return { sleeve: '#f2f4f7', cuff: '#0a63b7', stripe: '#0a63b7', hasStripe: true };
+    const sleeve = tc || '#0a63b7';
+    return { sleeve, cuff: '#f2f4f7', stripe: '#f2f4f7', hasStripe: true };
   }
-  return { sleeve: '#f3f5f8', cuff: '#dfe4ee', stripe: '#9aa4b2', hasStripe: false };
+  if (uniform === 'hoodie') {
+    const sleeve = tc || '#355c7d';
+    return { sleeve, cuff: shadeHex(sleeve, -0.24), stripe: shadeHex(sleeve, 0.22), hasStripe: false };
+  }
+  if (uniform === 'aodai') {
+    const sleeve = tc || '#f4f6fb';
+    return { sleeve, cuff: shadeHex(sleeve, -0.10), stripe: '#d4a954', hasStripe: false };
+  }
+  if (uniform === 'vest') {
+    const vestAccent = tc || '#1f2b48';
+    return { sleeve: '#f3f5f8', cuff: vestAccent, stripe: vestAccent, hasStripe: true };
+  }
+  // shirt (default)
+  const sleeve = tc || '#f3f5f8';
+  return { sleeve, cuff: tc ? shadeHex(sleeve, -0.12) : '#dfe4ee', stripe: '#9aa4b2', hasStripe: false };
 }
 
 function createMinecraftArm(T, side = 'right') {
@@ -94,16 +125,24 @@ function createMinecraftArm(T, side = 'right') {
   root.add(fingers);
 
   function setAppearance(avatar) {
-    const a = avatar || avatarDefaults;
+    const a = normalizeAvatar(avatar);
     skinMat.color.set(resolveSkinHex(a.skin));
-    const u = resolveUniformStyle(a.uniform);
+    const u = resolveUniformStyle(a.uniform, a.topColor);
     sleeveMat.color.set(u.sleeve);
     cuffMat.color.set(u.cuff);
     stripeMat.color.set(u.stripe);
     stripe.visible = u.hasStripe;
   }
 
-  return { root, setAppearance };
+  return {
+    root,
+    sleeve,
+    cuff,
+    stripe,
+    rightSleeve: side === 'right' ? sleeve : null,
+    leftSleeve: side === 'left' ? sleeve : null,
+    setAppearance
+  };
 }
 
 function buildFallbackFoodProp(T, kind) {
@@ -640,6 +679,7 @@ export function createFpvViewmodel(T, specialFactory) {
 
   let cachedSkin = '';
   let cachedUniform = '';
+  let cachedTopColor = '';
   let cachedLamboColor = '';
 
   const tmpPos = new T.Vector3();
@@ -752,12 +792,11 @@ export function createFpvViewmodel(T, specialFactory) {
     overlayEnabled = first;
 
     // Update avatar skin & uniform colors when changed
-    const av = state.avatar || avatarDefaults;
-    const skinKey = av.skin || avatarDefaults.skin;
-    const uniformKey = av.uniform || avatarDefaults.uniform;
-    if (skinKey !== cachedSkin || uniformKey !== cachedUniform) {
-      cachedSkin = skinKey;
-      cachedUniform = uniformKey;
+    const av = normalizeAvatar(state.avatar);
+    if (av.skin !== cachedSkin || av.uniform !== cachedUniform || av.topColor !== cachedTopColor) {
+      cachedSkin = av.skin;
+      cachedUniform = av.uniform;
+      cachedTopColor = av.topColor;
       for (const arm of allArms) arm.setAppearance(av);
     }
 

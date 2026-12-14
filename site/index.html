@@ -19,6 +19,7 @@
   </div>
   <span class="status" id="status">Đang mở cổng…</span>
   <nav class="profile-tools" aria-label="Tài khoản">
+    <button class="outline" id="open-wardrobe" type="button" hidden>Trang phục</button>
     <button class="outline" id="open-profile" type="button" hidden>Hồ sơ</button>
     <button class="outline" id="open-friends" type="button" hidden>Bạn bè</button>
     <details class="tools-menu"><summary>Menu</summary><div>
@@ -155,10 +156,13 @@
       <div class="avatar-preview"><canvas id="avatar-preview" width="48" height="64" aria-label="Xem trước nhân vật pixel"></canvas><span>Xem trước</span></div>
       <div class="avatar-options">
         <label>Mẫu nhân vật<select name="gender"><option value="male">Nam</option><option value="female">Nữ</option></select></label>
-        <label>Đồng phục<select name="uniform"><option value="shirt">Sơ mi trắng</option><option value="jacket">Áo khoác mùa đông</option><option value="sport">Áo thể dục</option></select></label>
+        <label>Trang phục<select name="uniform"><option value="shirt">Sơ mi trắng</option><option value="jacket">Áo khoác</option><option value="sport">Thể dục</option><option value="hoodie">Hoodie</option><option value="aodai">Áo dài</option><option value="vest">Gile / Vest</option></select></label>
         <label>Kiểu tóc<select name="hair"><option value="short">Tóc ngắn</option><option value="long">Tóc dài</option><option value="pony">Tóc buộc</option></select></label>
         <label>Màu tóc<select name="hairColor"><option value="dark">Nâu đậm</option><option value="brown">Nâu</option><option value="black">Đen</option></select></label>
         <label>Tông da<select name="skin"><option value="light">Sáng</option><option value="warm">Ấm</option><option value="deep">Nâu</option></select></label>
+        <label>Màu áo<select name="topColor"><option value="">Mặc định</option><option value="#f3f5f8">Trắng</option><option value="#1e293b">Đen than</option><option value="#1e40af">Xanh dương</option><option value="#7a1f35">Đỏ đô</option><option value="#15803d">Xanh lá</option><option value="#d97706">Vàng cam</option><option value="#7c3aed">Tím</option><option value="#e11d48">Hồng đào</option></select></label>
+        <label>Màu quần<select name="bottomColor"><option value="">Mặc định</option><option value="#1e2640">Xanh đậm</option><option value="#18181b">Đen</option><option value="#475569">Xám đá</option><option value="#854d0e">Kaki nâu</option><option value="#1d4ed8">Xanh jean</option><option value="#f1f5f9">Trắng kem</option></select></label>
+        <label>Phụ kiện<select name="accessory"><option value="none">Không</option><option value="glasses">Kính mắt</option><option value="cap">Mũ lưỡi trai</option><option value="headphones">Tai nghe</option><option value="backpack">Balo</option><option value="scarf">Khăn quàng</option></select></label>
       </div>
     </div>
     <div class="entry-actions"><button>Lưu nhân vật</button><button id="avatar-back" type="button" class="outline" hidden>Quay lại</button></div>

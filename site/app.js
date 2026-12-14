@@ -10,6 +10,7 @@ import {setupStudent} from '/student.js';
 import {setupProfiles} from '/profiles.js';
 import {setupAdmin} from '/social-tools.js';
 import {setupCommandConsole, isChordActive} from '/command-console.js';
+import {createHpSystem} from '/hp-system.js';
 
 const get = id => document.getElementById(id);
 const keys = new Set();
@@ -32,7 +33,57 @@ let tankFireCooldownUntil=0,lastNitroFxAt=0,lastNitroSoundAt=0,lastDriftFxAt=0,l
 let steerSmoothed=0,shownItemHud='',shownTouchUse='';
 let speedScale=1,flyMode=false;
 let lastDraw=0,nextDraw=0,lastClock=0;
-let sampleAt=0,draws=0,stableSamples=0,sampleRate=0,lastHud=-Infinity;
+let sampleAt=0,draws=0,stableSamples=0,sampleRate=0,emaFrameMs=0,lastHud=-Infinity;
+let respawning=false;
+
+function syncTargetHp(res){
+  if(!res || !res.id || !Number.isFinite(res.hp)) return;
+  const targetPlayer = players.find(p => p.id === res.id);
+  if(targetPlayer){
+    targetPlayer.hp = res.hp;
+    targetPlayer.maxHp = res.maxHp ?? targetPlayer.maxHp ?? 100;
+  }
+  if(me && res.id === me.id){
+    me.hp = res.hp;
+    me.maxHp = res.maxHp ?? me.maxHp ?? 100;
+    hpSystem?.setHp(me.hp, me.maxHp);
+  }
+}
+
+async function handleRespawn(){
+  if(!me || respawning) return;
+  respawning = true;
+  try{
+    stopEmote();
+    if(seatReturn || me.seated){
+      seatReturn = null;
+      me.seated = 0;
+      me.seatKind = null;
+      get('sit').textContent = 'Ngồi ghế';
+    }
+    activeVehicle = null;
+    activeHeld = null;
+    syncEquippedOnMe();
+    updateTray();
+    target = [];
+    Object.assign(me, entrySpawn, { vx: 0, vy: 0, vz: 0, speed: 0, turnRate: 0, accel: 0 });
+    me.y = getGroundY(me.x, me.z, me.y);
+    const res = await api('respawn', {});
+    me.hp = res.hp;
+    me.maxHp = res.maxHp;
+    hpSystem?.setHp(res.hp, res.maxHp, { silent: true });
+    toast('Đã hồi sinh tại cổng trường!');
+  }catch(err){
+    toast(err?.message || 'Hồi sinh thất bại.');
+  }finally{
+    respawning = false;
+  }
+}
+
+const hpSystem = createHpSystem({
+  stage: get('stage'),
+  onRespawn: () => { void handleRespawn(); }
+});
 
 function toast(message){
   clearTimeout(toastTimer);
@@ -188,6 +239,27 @@ function openLiveMotion(){
     const fx=JSON.parse(event.data);
     if(fx && fx.id!==me?.id)scene?.playRemoteFx(fx);
   });
+  liveMotion.addEventListener('hp',event=>{
+    const data=JSON.parse(event.data);
+    if(!data || !data.id)return;
+    const targetPlayer=players.find(p=>p.id===data.id);
+    if(targetPlayer){
+      targetPlayer.hp=data.hp;
+      targetPlayer.maxHp=data.maxHp;
+    }
+    if(me && data.id===me.id){
+      me.hp=data.hp;
+      me.maxHp=data.maxHp;
+      hpSystem?.setHp(data.hp,data.maxHp,{delta:data.delta,source:data.source});
+    }
+  });
+  liveMotion.addEventListener('avatar',event=>{
+    const data=JSON.parse(event.data);
+    if(!data || !data.id || !data.avatar)return;
+    const targetPlayer=players.find(p=>p.id===data.id);
+    if(targetPlayer)targetPlayer.avatar=data.avatar;
+    if(me && data.id===me.id)me.avatar=data.avatar;
+  });
   liveMotion.onerror=()=>{
     liveReady=false;
     void pollMotion();
@@ -239,7 +311,15 @@ async function poll(){
       emoteEnd:now+Math.max(0,(p.emoteUntil??0)-snapshot.serverTime),...emoteSamples.get(p.id)?.point
     }));
     const own=players.find(player=>player.id===me.id);
-    if(own){me.admin=own.admin;showAdmin(me.admin===true);}
+    if(own){
+      me.admin=own.admin;
+      showAdmin(me.admin===true);
+      if(Number.isFinite(own.hp) && own.hp!==me.hp){
+        me.hp=own.hp;
+        me.maxHp=own.maxHp??me.maxHp??100;
+        hpSystem?.setHp(me.hp,me.maxHp);
+      }
+    }
     me.speech = recent.get(me.id);
     applyHunt(snapshot.hunt,snapshot.serverTime);
     drawRoom(); drawTalk();openLiveMotion();
@@ -264,16 +344,32 @@ const studentSetup=setupStudent({get, api, onSession(session){
   get('go-mail').hidden=!student;
   document.querySelector('[data-tab=mail]').hidden=!student;
   get('chat-tabs').hidden=!student;
+}, onPreview(avatar){
+  if(me && avatar){
+    me.avatar=avatar;
+    scene?.setLocalPreviewAvatar?.(avatar);
+  }
 }, onEnter(player, avatar){
-  if(!player){ if(me) me.avatar = avatar; return; }
+  if(!player){
+    if(me){
+      me.avatar=avatar;
+      scene?.setLocalPreviewAvatar?.(null);
+    }
+    return;
+  }
   const floor=Number(/^f([0-3])_/.exec(player.map??'')?.[1]??0);
   activeVehicle=null;activeHeld=null;lamboColor=player.lamboColor||'yellow';ridingBike=false;
   lighterLit=true;lamboHeadlights=null;isNitroActive=false;akAmmo=30;akReloadUntil=0;akAutoFireHeld=false;adsToggled=adsHeld=false;
   me=Object.assign(player,{
-    y:player.y??floor*FLOOR_H,vx:0,vy:0,vz:0,speed:0,facing:0,
+    y:player.y??floor*FLOOR_H,vx:0,vy:0,vz:0,speed:0,facing:0,turnRate:0,accel:0,
+    hp:Number.isFinite(player.hp)?player.hp:100,
+    maxHp:Number.isFinite(player.maxHp)?player.maxHp:100,
     bike:false,vehicle:null,held:null,lamboColor,turretYaw:0,
     lighterLit:true,nitro:false,headlights:null,steerInput:0,selectedFood:null
   });
+  hpSystem?.setHp(me.hp,me.maxHp,{silent:true});
+  const wardrobeBtn=get('open-wardrobe');
+  if(wardrobeBtn)wardrobeBtn.hidden=false;
   syncEquippedOnMe();
   lastSent='';
   chatDock.hidden=false;
@@ -804,7 +900,9 @@ for(const btn of document.querySelectorAll('[data-spot]')){
 }
 get('go-mail').addEventListener('click', ()=>{ walk(mailSpot); selectArea('mail'); });
 get('go-table').addEventListener('click', ()=>{ walk(tableSpot); if(!scene) toast('Khu bàn ăn Căng tin'); });
-get('rotate').addEventListener('click', ()=>scene?.rotate());
+get('open-wardrobe')?.addEventListener('click',()=>{
+  void studentSetup.then(s=>s?.openWardrobe?.());
+});
 
 const items = ['bread','rice','tea'], prices = [10000,20000,8000];
 let selected = 0, shopping = false;
@@ -812,9 +910,15 @@ async function trade(action, index){
   if(!me || shopping) return;
   shopping = true;
   try{
-    me.wallet = await api('shop', {action, item:items[index]});
+    const res = await api('shop', {action, item:items[index]});
+    me.wallet = res;
+    if(action === 'eat' && Number.isFinite(res.hp)){
+      me.hp = res.hp;
+      me.maxHp = res.maxHp ?? me.maxHp ?? 100;
+      hpSystem?.setHp(me.hp, me.maxHp);
+    }
     updateTray();
-    const message=(action==='buy' ? 'Đã mua ' : 'Đã ăn ') + stalls[index].name;
+    const message=(action==='buy' ? 'Đã mua ' : 'Đã ăn ') + stalls[index].name + (action==='eat' ? ' (+25 HP)' : '');
     toast(message);return message;
   }catch(e){ toast(e.message);return e.message; }
   finally{ shopping = false; }
@@ -1500,13 +1604,28 @@ function motion(dt){
     me.vy -= 22.0 * dt;
     me.y += me.vy * dt;
     if(me.y <= newGround){
+      const impactVy = me.vy;
       me.y = newGround;
       me.vy = 0;
+      if(impactVy < -14.0 && !flyMode && !activeVehicle && !me.seated){
+        const dmg = Math.min(85, Math.max(10, Math.round((-impactVy - 13.0) * 5.5)));
+        void api('damage', { amount: dmg, source: 'fall' })
+          .then(syncTargetHp)
+          .catch(() => {});
+      }
     }
   }
 
+  const prevSpeed = me.speed ?? 0;
+  const prevFacing = me.facing ?? 0;
   me.speed = Math.hypot(me.vx, me.vz);
   if(me.speed > 0.2) me.facing = Math.atan2(me.vx, me.vz);
+  const safeDt = Math.max(0.001, dt);
+  me.accel = (me.speed - prevSpeed) / safeDt;
+  let facingDelta = (me.facing ?? 0) - prevFacing;
+  while(facingDelta > Math.PI) facingDelta -= Math.PI * 2;
+  while(facingDelta < -Math.PI) facingDelta += Math.PI * 2;
+  me.turnRate = facingDelta / safeDt;
   if(activeVehicle === 'tank'){
     const heading = scene?.heading() ?? 0;
     const camWorldYaw = Math.atan2(-Math.sin(heading), -Math.cos(heading));
@@ -1546,8 +1665,14 @@ function frame(time){
   const dt = Math.min((time - lastTime) / 1000, 0.05); lastTime = time;
   const modal=document.querySelector('dialog[open]');
   if(me){
-    if(scene&&!modal)motion(dt);
-    if(akAutoFireHeld && activeHeld==='ak47' && !modal && scene) tryFireAK47();
+    hpSystem?.update(dt);
+    const isKo = (me.hp ?? 100) <= 0;
+    if(isKo){
+      me.vx = 0; me.vz = 0; me.speed = 0; akAutoFireHeld = false;
+    } else {
+      if(scene&&!modal)motion(dt);
+      if(akAutoFireHeld && activeHeld==='ak47' && !modal && scene) tryFireAK47();
+    }
     const zone = zoneAt(me.x, me.z, me.y);
     if(time-lastHud>=70){
     lastHud=time;
@@ -1587,20 +1712,25 @@ function frame(time){
   if(scene){
     const rate=modal?10:scene.frameRate(), interval=1000/rate;
     if(rate!==sampleRate || time-lastDraw>600){
-      sampleAt=time;draws=stableSamples=0;sampleRate=rate;nextDraw=time;
+      sampleAt=time;draws=stableSamples=0;sampleRate=rate;nextDraw=time;emaFrameMs=interval;
     }
     if(time+1>=nextDraw){
+      const rawFrameMs=lastDraw>0?(time-lastDraw):interval;
+      if(rawFrameMs>0 && rawFrameMs<220){
+        emaFrameMs=emaFrameMs?(emaFrameMs*.86+rawFrameMs*.14):interval;
+      }
       const renderList=me?[...players.filter(p=>p.id!==me.id),me]:[];
       scene.markFocus(focusPoint);
       scene.render(renderList,me?.id,Math.min(.10,(time-lastDraw)/1000),time/1000);
       lastDraw=time;nextDraw=Math.max(time-interval*.65,nextDraw)+interval;
       draws++;
     }
-    if(time-sampleAt>=1750){
-      const fraction=draws*1000/(time-sampleAt)/rate;
-      if(!modal && fraction<.86){scene.adaptResolution(-.10);stableSamples=0;}
-      else if(!modal && fraction>.97 && ++stableSamples>=3){scene.adaptResolution(.06);stableSamples=0;}
-      else if(fraction<=.97)stableSamples=0;
+    if(time-sampleAt>=450){
+      if(!modal && draws>=4){
+        if(emaFrameMs>interval*1.18){scene.adaptResolution(-.03);stableSamples=0;}
+        else if(emaFrameMs<interval*1.05 && ++stableSamples>=4){scene.adaptResolution(.02);stableSamples=0;}
+        else if(emaFrameMs>=interval*1.05)stableSamples=0;
+      }
       sampleAt=time;draws=0;
     }
     if(time-lastClock>=500){
@@ -1690,6 +1820,30 @@ async function initScene(){
           clearTimeout(hitmarkerTimer);
           xhair.classList.add('hit');
           hitmarkerTimer=setTimeout(()=>xhair.classList.remove('hit'),140);
+        }
+      }
+      if(ev.type==='ak-hit-player' && ev.targetId && me){
+        void api('damage',{targetId:ev.targetId,amount:ev.damage??18,source:'ak47'})
+          .then(syncTargetHp)
+          .catch(()=>{});
+      }
+      if(ev.type==='tank-explosion' && !ev.remote && me && ev.pos){
+        const radius=ev.radius??5.5;
+        const seen=new Set();
+        const allPlayers=[me,...players];
+        for(const p of allPlayers){
+          if(!p || seen.has(p.id))continue;
+          seen.add(p.id);
+          const py=p.y??0;
+          const dy=ev.pos.y<py?(py-ev.pos.y):ev.pos.y>py+1.8?(ev.pos.y-(py+1.8)):0;
+          const d=Math.hypot((p.x??0)-ev.pos.x,dy,(p.z??0)-ev.pos.z);
+          if(d<=radius){
+            const falloff=1-Math.min(1,d/radius);
+            const dmg=Math.round(15+40*falloff);
+            void api('damage',{targetId:p.id,amount:dmg,source:'tank'})
+              .then(syncTargetHp)
+              .catch(()=>{});
+          }
         }
       }
       if(ev.type==='canvas-use'){
@@ -1853,6 +2007,17 @@ const commandConsole = setupCommandConsole({
   setNotice(notice){
     snapshot.notice = notice;
     drawRoom();
+  },
+  openWardrobe(){
+    if(!me) return false;
+    void studentSetup.then(s => s?.openWardrobe?.());
+    return true;
+  },
+  setHp(hp, maxHp = 100, opts = {}){
+    if(!me) return;
+    me.hp = hp;
+    me.maxHp = maxHp;
+    hpSystem?.setHp(hp, maxHp, opts);
   },
   onToggle(open){
     if(open) keys.clear();

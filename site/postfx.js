@@ -25,7 +25,6 @@ uniform sampler2D tDepth;
 uniform mat4 uInvProj;
 uniform mat4 uProj;
 uniform vec2 uResolution;
-uniform vec2 uDepthTexel;
 uniform float uIsOrtho;
 uniform float uRadius;
 uniform float uBias;
@@ -44,21 +43,8 @@ vec3 getViewPos(vec2 uv, float depth) {
   return view.xyz / (abs(w) > 1e-6 ? w : 1.0);
 }
 
-vec3 getViewNormal(vec2 uv, vec3 P) {
-  vec2 tx = uDepthTexel;
-  vec2 uvL = max(uv - vec2(tx.x, 0.0), vec2(0.0));
-  vec2 uvR = min(uv + vec2(tx.x, 0.0), vec2(1.0));
-  vec2 uvD = max(uv - vec2(0.0, tx.y), vec2(0.0));
-  vec2 uvU = min(uv + vec2(0.0, tx.y), vec2(1.0));
-
-  vec3 pL = getViewPos(uvL, texture2D(tDepth, uvL).r);
-  vec3 pR = getViewPos(uvR, texture2D(tDepth, uvR).r);
-  vec3 pD = getViewPos(uvD, texture2D(tDepth, uvD).r);
-  vec3 pU = getViewPos(uvU, texture2D(tDepth, uvU).r);
-
-  vec3 dPdx = (abs(pR.z - P.z) < abs(P.z - pL.z)) ? (pR - P) : (P - pL);
-  vec3 dPdy = (abs(pU.z - P.z) < abs(P.z - pD.z)) ? (pU - P) : (P - pD);
-  vec3 n = cross(dPdx, dPdy);
+vec3 getViewNormal(vec3 P) {
+  vec3 n = cross(dFdx(P), dFdy(P));
   float len = length(n);
   return (len > 1e-6) ? (n / len) : vec3(0.0, 0.0, 1.0);
 }
@@ -68,7 +54,7 @@ void main() {
   float isSky = step(0.99985, depth);
 
   vec3 P = getViewPos(vUv, depth);
-  vec3 N = getViewNormal(vUv, P);
+  vec3 N = getViewNormal(P);
 
   // Convert world radius (meters) into UV radius for both Ortho and Perspective
   float worldR = uRadius * (uIsOrtho > 0.5 ? 1.15 : 0.85);
@@ -523,7 +509,6 @@ export function createPostFX(T, renderer, scene) {
     uInvProj: { value: new T.Matrix4() },
     uProj: { value: new T.Matrix4() },
     uResolution: { value: new T.Vector2(1, 1) },
-    uDepthTexel: { value: new T.Vector2(1, 1) },
     uIsOrtho: { value: 0 },
     uRadius: { value: 0.85 },
     uBias: { value: 0.032 },
@@ -668,7 +653,6 @@ export function createPostFX(T, renderer, scene) {
     });
 
     ssaoMat.uniforms.uResolution.value.set(halfW, halfH);
-    ssaoMat.uniforms.uDepthTexel.value.set(1 / bw, 1 / bh);
     bloomExtractMat.uniforms.uTexelSize.value.set(1 / bw, 1 / bh);
     fxaaMat.uniforms.uTexelSize.value.set(1 / bw, 1 / bh);
   }

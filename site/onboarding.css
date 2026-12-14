@@ -99,6 +99,22 @@
 }
 #join[data-step="google-step"]{width:min(470px,calc(100% - 28px))}
 #join[data-step="student-form"]{width:min(550px,calc(100% - 28px))}
+#join[data-step="avatar-form"]{width:min(760px,calc(100% - 24px));overflow-y:auto;overscroll-behavior:contain}
+#join[data-step="avatar-form"] .designer{grid-template-columns:minmax(150px,.62fr) minmax(0,1.38fr);gap:14px;align-items:start}
+#join[data-step="avatar-form"] .avatar-preview{position:sticky;top:0}
+#join[data-step="avatar-form"] .avatar-options{display:grid;gap:8px;min-width:0}
+#join[data-step="avatar-form"] .avatar-field{display:grid;gap:3px;min-width:0}
+#join[data-step="avatar-form"] .avatar-field legend{font-size:.79rem;font-weight:750;margin-bottom:2px}
+#join[data-step="avatar-form"] .avatar-swatches{gap:6px}
+#join[data-step="avatar-form"] .avatar-swatches span{padding:5px 7px;min-height:32px;border-radius:999px;gap:4px}
+#join[data-step="avatar-form"] .avatar-swatches i{width:16px;height:16px;border:1.5px solid rgba(255,255,255,.45)}
+#join[data-step="avatar-form"] .avatar-swatches span:not(:has(> i.swatch-default)){padding:5px;min-width:30px;justify-content:center}
+@media(max-width:640px){
+  #join[data-step="avatar-form"] .designer{grid-template-columns:1fr;gap:10px}
+  #join[data-step="avatar-form"] .avatar-preview{position:static;min-height:112px;height:122px}
+  #join[data-step="avatar-form"] .avatar-preview canvas{width:64px}
+  #join[data-step="avatar-form"] .avatar-preview span{position:absolute;right:8px;bottom:8px}
+}
 #join[data-step]::backdrop{background:radial-gradient(ellipse at 50% 24%,#254873a6,transparent 70%),#101c32ee}
 #join[data-step] .entry-head{border-color:#a6bee035}
 #join[data-step] .entry-head h2{color:#f7f9ff}

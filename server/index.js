@@ -84,9 +84,11 @@ const vnDay = (t = Date.now()) => new Date(t + 7 * 3600e3).toISOString().slice(0
 
 // ============================ HỒ SƠ ============================
 const AVATAR = {
-  gender:['male', 'female'], uniform:['shirt', 'jacket', 'sport'], hair:['short', 'long', 'pony'],
+  gender:['male', 'female'], uniform:['shirt', 'jacket', 'sport', 'hoodie', 'aodai', 'vest'], hair:['short', 'long', 'pony'],
   skin:['light', 'warm', 'deep'], hairColor:['dark', 'brown', 'black']
 };
+const ACCESSORY_TYPES = ['none', 'glasses', 'cap', 'headphones', 'backpack', 'scarf'];
+const HEX_COLOR = /^#[0-9a-f]{6}$/i;
 const THEMES = ['courtyard', 'sunset', 'library', 'night'];
 const BADGES = ['none', 'book', 'ball', 'star', 'leaf'];
 const SHOP = {bread:10000, rice:20000, tea:8000};
@@ -96,6 +98,12 @@ const VEHICLES = new Set(['bike', 'lambo', 'tank']);
 const HELD_ITEMS = new Set(['ak47', 'lighter']);
 const LAMBO_COLORS = new Set(['yellow', 'red', 'green', 'black', 'white']);
 
+function cleanHexColor(v){
+  if(v === undefined || v === null || v === '') return '';
+  if(typeof v !== 'string' || !HEX_COLOR.test(v)) fail(400, 'Diện mạo không hợp lệ.');
+  return v.toLowerCase();
+}
+
 function cleanAvatar(v){
   if(!v || typeof v !== 'object') fail(400, 'Diện mạo không hợp lệ.');
   const out = {};
@@ -103,6 +111,11 @@ function cleanAvatar(v){
     if(!options.includes(v[k])) fail(400, 'Diện mạo không hợp lệ.');
     out[k] = v[k];
   }
+  out.topColor = cleanHexColor(v.topColor);
+  out.bottomColor = cleanHexColor(v.bottomColor);
+  const acc = v.accessory === undefined || v.accessory === null || v.accessory === '' ? 'none' : v.accessory;
+  if(!ACCESSORY_TYPES.includes(acc)) fail(400, 'Diện mạo không hợp lệ.');
+  out.accessory = acc;
   return out;
 }
 function cleanStudentCard(v){
@@ -176,7 +189,7 @@ function publicPlayer(p){
     id:p.id, name:p.name, role:p.role, admin:p.admin, className:p.className, entryYear:p.entryYear, avatar:p.avatar,
     x:p.x, y:p.y, z:p.z, map:p.map, seated:p.seated, bike:vehicle === 'bike',
     vehicle, held:p.held ?? null, lamboColor:p.lamboColor || 'yellow', turretYaw:p.turretYaw ?? 0,
-    wheelie:p.wheelie,
+    wheelie:p.wheelie, hp:p.hp ?? 100, maxHp:p.maxHp ?? 100,
     emote:p.emoteUntil > now ? p.emote : null, emoteUntil:p.emoteUntil, positionTime:p.positionTime
   };
 }
@@ -185,7 +198,7 @@ const sample = p => {
   return {
     id:p.id, x:p.x, y:p.y, z:p.z, map:p.map, seated:p.seated, bike:vehicle === 'bike',
     vehicle, held:p.held ?? null, lamboColor:p.lamboColor || 'yellow', turretYaw:p.turretYaw ?? 0,
-    wheelie:p.wheelie, serverTime:p.positionTime
+    wheelie:p.wheelie, hp:p.hp ?? 100, maxHp:p.maxHp ?? 100, serverTime:p.positionTime
   };
 };
 
@@ -204,6 +217,7 @@ function joinPresence(u){
       id:u.id, x:saved ? u.x : entrySpawn.x, y:saved ? u.y ?? 0 : entrySpawn.y, z:saved ? u.z : entrySpawn.z,
       map:saved ? u.map : entrySpawn.map, seated:false, bike:false, vehicle:null, held:null, lamboColor:'yellow', turretYaw:0,
       wheelie:0, emote:null, emoteUntil:0,
+      hp:100, maxHp:100, lastDamageAt:0,
       positionTime:now, lastActive:now, enteredAt:now, posDirty:false
     };
     presence.set(u.id, p);
@@ -279,8 +293,13 @@ api('POST', 'student', 'session', ({user, body}) => {
 });
 
 api('POST', 'avatar', 'session', ({user, body}) => {
-  const u = store.updateUser(user.id, {avatar:JSON.stringify(cleanAvatar(body))});
-  const p = presence.get(u.id); if(p) syncPresence(p, u);
+  const avatar = cleanAvatar(body);
+  const u = store.updateUser(user.id, {avatar:JSON.stringify(avatar)});
+  const p = presence.get(u.id);
+  if(p){
+    syncPresence(p, u);
+    broadcast('avatar', {id:u.id, avatar, serverTime:Date.now()});
+  }
   return {profile:profileCard(u)};
 });
 
@@ -425,11 +444,70 @@ api('POST', 'post', 'player', ({user, player:p, body}) => {
   return {ok:true};
 });
 
-api('POST', 'shop', 'player', ({user, body}) => {
+function cleanHpAmount(v, label = 'Lượng máu'){
+  const n = Number(v);
+  if(!Number.isFinite(n) || n < 1 || n > 100) fail(400, `${label} không hợp lệ (1..100).`);
+  return Math.round(n);
+}
+function cleanSource(v, fallback = 'unknown'){
+  if(typeof v !== 'string') return fallback;
+  const s = v.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 32);
+  return s || fallback;
+}
+function applyDamage(target, amount, source, attackerId = target.id){
+  const prev = target.hp;
+  target.hp = Math.max(0, prev - amount);
+  const applied = prev - target.hp;
+  const now = Date.now();
+  target.lastDamageAt = now;
+  broadcast('hp', {
+    id:target.id, hp:target.hp, maxHp:target.maxHp, delta:-applied,
+    source, attackerId, serverTime:now
+  });
+  return {id:target.id, hp:target.hp, maxHp:target.maxHp};
+}
+function applyHeal(target, amount, source){
+  const prev = target.hp;
+  target.hp = Math.min(target.maxHp, prev + amount);
+  const gained = target.hp - prev;
+  broadcast('hp', {
+    id:target.id, hp:target.hp, maxHp:target.maxHp, delta:gained,
+    source, serverTime:Date.now()
+  });
+  return {id:target.id, hp:target.hp, maxHp:target.maxHp};
+}
+
+api('POST', 'damage', 'player', ({player, body}) => {
+  const amount = cleanHpAmount(body.amount, 'Sát thương');
+  const targetId = body.targetId ? String(body.targetId) : player.id;
+  const target = presence.get(targetId);
+  if(!target) fail(404, 'Không tìm thấy người chơi.');
+  throttle('dmg:' + player.id + ':' + target.id, 60);
+  return applyDamage(target, amount, cleanSource(body.source, 'unknown'), player.id);
+});
+
+api('POST', 'heal', 'player', ({player, body}) => {
+  const amount = cleanHpAmount(body.amount, 'Lượng hồi máu');
+  return applyHeal(player, amount, cleanSource(body.source, 'heal'));
+});
+
+api('POST', 'respawn', 'player', ({player}) => {
+  const prev = player.hp;
+  player.hp = player.maxHp;
+  player.lastDamageAt = 0;
+  const restored = player.hp - prev;
+  broadcast('hp', {
+    id:player.id, hp:player.hp, maxHp:player.maxHp, delta:restored,
+    source:'respawn', serverTime:Date.now()
+  });
+  return {id:player.id, hp:player.hp, maxHp:player.maxHp};
+});
+
+api('POST', 'shop', 'player', ({user, player, body}) => {
   const item = body.item;
   if(!Object.hasOwn(SHOP, item)) fail(400, 'Món này không có bán.');
   throttle('shop:' + user.id, 250);
-  return store.tx(() => {
+  const w = store.tx(() => {
     const u = store.getUser(user.id);
     if(body.action === 'buy'){
       if(u.balance < SHOP[item]) fail(400, 'Ví không đủ tiền.');
@@ -442,6 +520,11 @@ api('POST', 'shop', 'player', ({user, body}) => {
     }
     fail(400, 'Hành động không hợp lệ.');
   });
+  if(body.action === 'eat'){
+    const hpState = applyHeal(player, 25, 'eat:' + item);
+    return {...w, hp:hpState.hp, maxHp:hpState.maxHp};
+  }
+  return w;
 });
 
 // ----- Hồ sơ & bạn bè -----
@@ -537,9 +620,32 @@ api('GET', 'game-state', 'player', ({player, url}) => games.state(player.id, url
 api('POST', 'game-action', 'player', ({player, body}) => games.action(player.id, String(body.game), String(body.action), body));
 
 // ----- Lệnh đặc biệt (E+O+P Command Console) -----
-api('POST', 'cmd', 'player', ({user, body}) => {
+api('POST', 'cmd', 'player', ({user, player, body}) => {
   if(!auth.isAdminUser(user) && !auth.devLogin) fail(403, 'Bạn không có quyền dùng khung lệnh đặc biệt.');
   const action = String(body.action ?? '');
+  if(action === 'hp'){
+    const amount = cleanHpAmount(body.amount ?? body.hp, 'Lượng máu');
+    const prev = player.hp;
+    player.hp = Math.min(player.maxHp, amount);
+    const delta = player.hp - prev;
+    const now = Date.now();
+    if(delta < 0) player.lastDamageAt = now;
+    broadcast('hp', {id:player.id, hp:player.hp, maxHp:player.maxHp, delta, source:'cmd', serverTime:now});
+    return {ok:true, id:player.id, hp:player.hp, maxHp:player.maxHp, message:`Đã đặt máu: ${player.hp}/${player.maxHp} HP.`};
+  }
+  if(action === 'damage'){
+    const amount = cleanHpAmount(body.amount, 'Sát thương');
+    const targetId = body.targetId ? String(body.targetId) : player.id;
+    const target = presence.get(targetId);
+    if(!target) fail(404, 'Không tìm thấy người chơi.');
+    const res = applyDamage(target, amount, 'cmd', player.id);
+    return {ok:true, ...res, message:`Đã gây ${amount} sát thương (còn ${res.hp}/${res.maxHp} HP).`};
+  }
+  if(action === 'heal'){
+    const amount = body.amount === undefined ? player.maxHp : cleanHpAmount(body.amount, 'Lượng hồi máu');
+    const res = applyHeal(player, amount, 'cmd');
+    return {ok:true, ...res, message:`Đã hồi máu (hiện tại ${res.hp}/${res.maxHp} HP).`};
+  }
   if(action === 'money'){
     const amount = Number(body.amount);
     if(!Number.isInteger(amount) || amount < 0 || amount > 999_999_999_999)
@@ -785,12 +891,20 @@ setInterval(() => {
 // Minigame tick.
 setInterval(() => games.tick(), 100).unref();
 
-// Dọn người không còn hoạt động + lưu vị trí xuống SQLite mỗi 2 giây.
+// Dọn người không còn hoạt động + lưu vị trí xuống SQLite + hồi máu Roblox mỗi 2 giây.
 setInterval(() => {
   const now = Date.now();
   for(const p of presence.values()){
-    if(now - p.lastActive > ACTIVE_TIMEOUT) leavePresence(p.id);
-    else savePosition(p);
+    if(now - p.lastActive > ACTIVE_TIMEOUT){ leavePresence(p.id); continue; }
+    savePosition(p);
+    if(p.hp > 0 && p.hp < p.maxHp && now - p.lastDamageAt >= 5000){
+      const prev = p.hp;
+      p.hp = Math.min(p.maxHp, prev + 8);
+      const gained = p.hp - prev;
+      if(gained > 0){
+        broadcast('hp', {id:p.id, hp:p.hp, maxHp:p.maxHp, delta:gained, source:'regen', serverTime:now});
+      }
+    }
   }
   for(const [k, t] of lastHit) if(now - t > 60_000) lastHit.delete(k);
 }, 2000).unref();

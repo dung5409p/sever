@@ -498,9 +498,9 @@ export function getGroundY(x, z, curY = 0){
 
   // Bục giảng nâng cao 0.22m bên trong 42 phòng học!
   const approxFloor = Math.max(0, Math.min(3, Math.round(best / FLOOR_H)));
-  for(let i = 0; i < classrooms.length; i++){
-    const rm = classrooms[i];
-    if(rm.floor !== approxFloor) continue;
+  const floorRooms = floorClassrooms[approxFloor];
+  for(let i = 0; i < floorRooms.length; i++){
+    const rm = floorRooms[i];
     const p = rm.podium;
     if(Math.abs(x - p.x) <= p.wX/2 && Math.abs(z - p.z) <= p.wZ/2){
       const py = rm.y + p.h;
@@ -514,11 +514,18 @@ export function floorOfY(y){
   return Math.max(0, Math.min(3, Math.floor((y + 0.9) / FLOOR_H)));
 }
 
+export const floorClassrooms = [[], [], [], []];
+for(let i = 0; i < classrooms.length; i++){
+  const r = classrooms[i];
+  if(r.floor >= 0 && r.floor < 4) floorClassrooms[r.floor].push(r);
+}
+
 export function findRoomAt(x, z, y = 0){
   const f = floorOfY(y);
-  for(let i = 0; i < classrooms.length; i++){
-    const r = classrooms[i];
-    if(r.floor === f && x >= r.x1 && x <= r.x2 && z >= r.z1 && z <= r.z2) return r;
+  const rooms = floorClassrooms[f];
+  for(let i = 0; i < rooms.length; i++){
+    const r = rooms[i];
+    if(x >= r.x1 && x <= r.x2 && z >= r.z1 && z <= r.z2) return r;
   }
   return null;
 }
@@ -530,14 +537,24 @@ export const seatProfile={
   teacher:{height:.52,forward:.055}
 };
 const seatRange=1.28;
-const seatKey=(x,z,floor)=>[Math.round(x*100),Math.round(z*100),floor].join(',');
-const occupiedSeats=new Map(benches.map(seat=>[seatKey(seat.x,seat.z,seat.floor),seat]));
-export function findOccupiedSeat(x,z,y){
-  return occupiedSeats.get(seatKey(x,z,floorOfY(y)))??null;
-}
-const outdoorSeats=benches.filter(seat=>!seat.roomId);
+const seatIntKey=(x,z)=>(Math.round(x*100)+10000)*32768+(Math.round(z*100)+10000);
+export const floorBenches=[[],[],[],[]];
+const floorOutdoorSeats=[[],[],[],[]];
+const floorOccupiedSeats=[new Map(),new Map(),new Map(),new Map()];
 const classroomSeats=new Map(classrooms.map(room=>[room.id,[]]));
-for(const seat of benches)if(seat.roomId)classroomSeats.get(seat.roomId).push(seat);
+for(let i=0;i<benches.length;i++){
+  const seat=benches[i];
+  const f=seat.floor;
+  if(f>=0&&f<4){
+    floorBenches[f].push(seat);
+    floorOccupiedSeats[f].set(seatIntKey(seat.x,seat.z),seat);
+    if(!seat.roomId)floorOutdoorSeats[f].push(seat);
+  }
+  if(seat.roomId)classroomSeats.get(seat.roomId)?.push(seat);
+}
+export function findOccupiedSeat(x,z,y){
+  return floorOccupiedSeats[floorOfY(y)].get(seatIntKey(x,z))??null;
+}
 
 export function canReachSeat(player,seat){
   if(!seat||seat.floor!==floorOfY(player.y)||
@@ -557,11 +574,12 @@ export function canReachSeat(player,seat){
 }
 
 export function findReachableSeat(player){
-  const room=findRoomAt(player.x,player.z,player.y);
-  const seats=room?classroomSeats.get(room.id):outdoorSeats;
   const floor=floorOfY(player.y);
+  const room=findRoomAt(player.x,player.z,player.y);
+  const seats=room?(classroomSeats.get(room.id)??noBlockers):floorOutdoorSeats[floor];
   let nearest=null,closest=seatRange**2;
-  for(const seat of seats){
+  for(let i=0;i<seats.length;i++){
+    const seat=seats[i];
     if(seat.floor!==floor)continue;
     const d=(seat.x-player.x)**2+(seat.z-player.z)**2;
     if(d<closest && canReachSeat(player,seat)){nearest=seat;closest=d;}
@@ -594,17 +612,27 @@ export function getCutaway(x, z, y = 0){
   return null;
 }
 
-const cellOf=value=>Math.floor(value/4);
-const cellKey=(x,z)=>x*128+z;
+const CELL = 4.0;
+const BLOCKER_RADIUS = 0.25;
+const cellOf=value=>Math.floor(value/CELL);
+const cellKey=(cx,cz)=>(cx+128)*256+(cz+128);
 const blockerGrid=floorBlockers.map(blockers=>{
   const grid=new Map();
-  for(const b of blockers){
+  const pad=BLOCKER_RADIUS+0.001;
+  for(let i=0;i<blockers.length;i++){
+    const b=blockers[i];
     const [x,z,w,d]=b;
-    for(let cx=cellOf(x-w-0.25);cx<=cellOf(x+w+0.25);cx++){
-      for(let cz=cellOf(z-d-0.25);cz<=cellOf(z+d+0.25);cz++){
+    const minCx=cellOf(x-w-pad), maxCx=cellOf(x+w+pad);
+    const minCz=cellOf(z-d-pad), maxCz=cellOf(z+d+pad);
+    for(let cx=minCx;cx<=maxCx;cx++){
+      for(let cz=minCz;cz<=maxCz;cz++){
         const key=cellKey(cx,cz);
-        if(!grid.has(key))grid.set(key,[]);
-        grid.get(key).push(b);
+        let bucket=grid.get(key);
+        if(!bucket){
+          bucket=[];
+          grid.set(key,bucket);
+        }
+        bucket.push(b);
       }
     }
   }
