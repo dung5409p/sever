@@ -83,6 +83,14 @@ export function createCampusAudio() {
   let fountainPanner = null;
   let bikeGain = null;
   let bikeFilter = null;
+  let lamboGain = null;
+  let lamboOsc1 = null;
+  let lamboOsc2 = null;
+  let lamboFilter = null;
+  let tankGain = null;
+  let tankFilter = null;
+  let tankSubOsc = null;
+  let tankSubGain = null;
 
   // State tracking across frames
   let stepAccum = 0;
@@ -251,6 +259,44 @@ export function createCampusAudio() {
     bikeGain = ctx.createGain();
     bikeGain.gain.value = 0.0;
     bikeSrc.connect(bikeFilter).connect(bikeGain).connect(limiter);
+
+    // 6. Lamborghini sporty engine hum (warm dual-oscillator lowpass)
+    lamboOsc1 = ctx.createOscillator();
+    lamboOsc1.type = 'sawtooth';
+    lamboOsc1.frequency.value = 56;
+    lamboOsc2 = ctx.createOscillator();
+    lamboOsc2.type = 'triangle';
+    lamboOsc2.frequency.value = 112;
+    lamboFilter = ctx.createBiquadFilter();
+    lamboFilter.type = 'lowpass';
+    lamboFilter.frequency.value = 220;
+    lamboFilter.Q.value = 1.6;
+    lamboGain = ctx.createGain();
+    lamboGain.gain.value = 0.0;
+    const lamboOsc2Gain = ctx.createGain();
+    lamboOsc2Gain.gain.value = 0.55;
+    lamboOsc1.connect(lamboFilter);
+    lamboOsc2.connect(lamboOsc2Gain).connect(lamboFilter);
+    lamboFilter.connect(lamboGain).connect(limiter);
+    lamboOsc1.start();
+    lamboOsc2.start();
+
+    // 7. Tank steady low diesel & track rumble
+    const tankSrc = createLoopSource(brownBuf, 2.7);
+    tankFilter = ctx.createBiquadFilter();
+    tankFilter.type = 'lowpass';
+    tankFilter.frequency.value = 140;
+    tankGain = ctx.createGain();
+    tankGain.gain.value = 0.0;
+    tankSrc.connect(tankFilter).connect(tankGain).connect(limiter);
+
+    tankSubOsc = ctx.createOscillator();
+    tankSubOsc.type = 'triangle';
+    tankSubOsc.frequency.value = 42;
+    tankSubGain = ctx.createGain();
+    tankSubGain.gain.value = 0.0;
+    tankSubOsc.connect(tankSubGain).connect(limiter);
+    tankSubOsc.start();
 
     // Keep reference to limiter for one-shot events
     ctx._campusOut = limiter;
@@ -606,6 +652,168 @@ export function createCampusAudio() {
       return;
     }
 
+    if (name === 'lighter') {
+      // Crisp metallic Zippo flip-top click + flint spark hiss
+      for (const [freq, amp, dur] of [[2480, 0.045, 0.055], [4120, 0.026, 0.042]]) {
+        const osc = ctx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.0001, now);
+        g.gain.linearRampToValueAtTime(amp, now + 0.002);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+        osc.connect(g).connect(out);
+        osc.start(now);
+        osc.stop(now + dur + 0.01);
+      }
+      const sparkT = now + 0.028;
+      const src = ctx.createBufferSource();
+      src.buffer = whiteBuf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(3600, sparkT);
+      bp.Q.value = 1.8;
+      const sg = ctx.createGain();
+      sg.gain.setValueAtTime(0.0001, sparkT);
+      sg.gain.linearRampToValueAtTime(0.055, sparkT + 0.008);
+      sg.gain.exponentialRampToValueAtTime(0.0001, sparkT + 0.085);
+      src.connect(bp).connect(sg).connect(out);
+      src.start(sparkT, Math.random() * 1.8, 0.10);
+      return;
+    }
+
+    if (name === 'lambo') {
+      // Warm sporty supercar rev
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(420, now);
+      lp.frequency.exponentialRampToValueAtTime(1480, now + 0.18);
+      lp.frequency.exponentialRampToValueAtTime(520, now + 0.56);
+      lp.Q.value = 2.0;
+
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.068, now + 0.07);
+      g.gain.exponentialRampToValueAtTime(0.032, now + 0.30);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.58);
+      lp.connect(g).connect(out);
+
+      for (const [type, f0, f1, f2, lvl] of [['sawtooth', 92, 245, 118, 0.65], ['triangle', 184, 490, 236, 0.45]]) {
+        const osc = ctx.createOscillator();
+        osc.type = type;
+        osc.frequency.setValueAtTime(f0, now);
+        osc.frequency.exponentialRampToValueAtTime(f1, now + 0.19);
+        osc.frequency.exponentialRampToValueAtTime(f2, now + 0.56);
+        const og = ctx.createGain();
+        og.gain.value = lvl;
+        osc.connect(og).connect(lp);
+        osc.start(now);
+        osc.stop(now + 0.60);
+      }
+      return;
+    }
+
+    if (name === 'tank') {
+      // Deep armored diesel rumble
+      const src = ctx.createBufferSource();
+      src.buffer = brownBuf;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(170, now);
+      lp.frequency.linearRampToValueAtTime(105, now + 0.55);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.095, now + 0.08);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.56);
+      src.connect(lp).connect(g).connect(out);
+      src.start(now, Math.random() * 1.5, 0.60);
+
+      const sub = ctx.createOscillator();
+      sub.type = 'triangle';
+      sub.frequency.setValueAtTime(48, now);
+      sub.frequency.linearRampToValueAtTime(38, now + 0.50);
+      const sg = ctx.createGain();
+      sg.gain.setValueAtTime(0.0001, now);
+      sg.gain.linearRampToValueAtTime(0.055, now + 0.06);
+      sg.gain.exponentialRampToValueAtTime(0.0001, now + 0.52);
+      sub.connect(sg).connect(out);
+      sub.start(now);
+      sub.stop(now + 0.55);
+      return;
+    }
+
+    if (name === 'puff') {
+      // Soft celebratory pop + confetti whoosh
+      const pop = ctx.createOscillator();
+      pop.type = 'sine';
+      pop.frequency.setValueAtTime(185, now);
+      pop.frequency.exponentialRampToValueAtTime(64, now + 0.085);
+      const pg = ctx.createGain();
+      pg.gain.setValueAtTime(0.0001, now);
+      pg.gain.linearRampToValueAtTime(0.085, now + 0.006);
+      pg.gain.exponentialRampToValueAtTime(0.0001, now + 0.095);
+      pop.connect(pg).connect(out);
+      pop.start(now);
+      pop.stop(now + 0.11);
+
+      const src = ctx.createBufferSource();
+      src.buffer = pinkBuf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(620, now);
+      bp.frequency.exponentialRampToValueAtTime(2400, now + 0.24);
+      bp.Q.value = 1.1;
+      const wg = ctx.createGain();
+      wg.gain.setValueAtTime(0.0001, now);
+      wg.gain.linearRampToValueAtTime(0.068, now + 0.03);
+      wg.gain.exponentialRampToValueAtTime(0.0001, now + 0.28);
+      src.connect(bp).connect(wg).connect(out);
+      src.start(now, Math.random() * 1.5, 0.30);
+
+      for (const [idx, f] of [1046.5, 1318.5].entries()) {
+        const t0 = now + 0.03 + idx * 0.045;
+        const ch = ctx.createOscillator();
+        ch.type = 'sine';
+        ch.frequency.setValueAtTime(f, t0);
+        const cg = ctx.createGain();
+        cg.gain.setValueAtTime(0.0001, t0);
+        cg.gain.linearRampToValueAtTime(0.022, t0 + 0.008);
+        cg.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.22);
+        ch.connect(cg).connect(out);
+        ch.start(t0);
+        ch.stop(t0 + 0.24);
+      }
+      return;
+    }
+
+    if (name === 'equip') {
+      // Subtle crisp equip click
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(920, now);
+      osc.frequency.exponentialRampToValueAtTime(420, now + 0.032);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.036, now + 0.003);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.038);
+      osc.connect(g).connect(out);
+      osc.start(now);
+      osc.stop(now + 0.045);
+
+      const src = ctx.createBufferSource();
+      src.buffer = whiteBuf;
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 2600;
+      const ng = ctx.createGain();
+      ng.gain.setValueAtTime(0.0001, now);
+      ng.gain.linearRampToValueAtTime(0.018, now + 0.002);
+      ng.gain.exponentialRampToValueAtTime(0.0001, now + 0.018);
+      src.connect(hp).connect(ng).connect(out);
+      src.start(now, Math.random() * 2.0, 0.025);
+      return;
+    }
+
     if (name === 'sit' || name === 'ui' || name === 'click') {
       const osc = ctx.createOscillator();
       osc.type = 'sine';
@@ -630,7 +838,11 @@ export function createCampusAudio() {
     const z = Number.isFinite(state.z) ? state.z : 0;
     const speed = Math.max(0, Number.isFinite(state.speed) ? state.speed : 0);
     const grounded = state.grounded !== undefined ? !!state.grounded : true;
-    const bike = !!state.bike;
+    const vehicle = state.vehicle || (state.bike ? 'bike' : null);
+    const onBike = vehicle === 'bike';
+    const onLambo = vehicle === 'lambo';
+    const onTank = vehicle === 'tank';
+    const inVehicle = Boolean(vehicle);
     const wheelie = !!state.wheelie;
     const surface = state.surface || 'tile';
     const isNight = !!state.isNight;
@@ -695,7 +907,7 @@ export function createCampusAudio() {
     }
 
     // 6. Bicycle rolling hum + pedal ticks + wheelie whoosh
-    if (bike && grounded && speed > 0.25) {
+    if (onBike && grounded && speed > 0.25) {
       const normSpd = Math.min(1.0, speed / 8.5);
       bikeGain.gain.setTargetAtTime(0.018 + normSpd * 0.048, now, 0.10);
       bikeFilter.frequency.setTargetAtTime(220 + normSpd * 340, now, 0.10);
@@ -709,24 +921,46 @@ export function createCampusAudio() {
       pedalAccum = 0;
     }
 
-    if (bike && wheelie && !prevWheelie) {
+    if (onBike && wheelie && !prevWheelie) {
       playWheelieWhoosh();
     }
 
-    // 7. Footsteps triggered by movement distance (when walking/running on ground)
-    if (!bike && grounded && speed > 0.35) {
+    // 7. Lamborghini sporty engine hum & Tank low diesel/track rumble
+    if (onLambo) {
+      const normLambo = Math.min(1.0, speed / 22.5);
+      lamboGain.gain.setTargetAtTime(0.026 + normLambo * 0.052, now, 0.10);
+      lamboOsc1.frequency.setTargetAtTime(56 + normLambo * 112, now, 0.09);
+      lamboOsc2.frequency.setTargetAtTime(112 + normLambo * 224, now, 0.09);
+      lamboFilter.frequency.setTargetAtTime(210 + normLambo * 620, now, 0.10);
+    } else {
+      lamboGain.gain.setTargetAtTime(0.0, now, 0.12);
+    }
+
+    if (onTank) {
+      const normTank = Math.min(1.0, speed / 11.5);
+      tankGain.gain.setTargetAtTime(0.046 + normTank * 0.068, now, 0.12);
+      tankFilter.frequency.setTargetAtTime(135 + normTank * 145, now, 0.12);
+      tankSubOsc.frequency.setTargetAtTime(40 + normTank * 24, now, 0.12);
+      tankSubGain.gain.setTargetAtTime(0.024 + normTank * 0.028, now, 0.12);
+    } else {
+      tankGain.gain.setTargetAtTime(0.0, now, 0.14);
+      tankSubGain.gain.setTargetAtTime(0.0, now, 0.14);
+    }
+
+    // 8. Footsteps triggered by movement distance (when walking/running on ground)
+    if (!inVehicle && grounded && speed > 0.35) {
       const stride = speed > 4.2 ? 1.92 : 1.52;
       stepAccum += speed * dt;
       if (stepAccum >= stride) {
         stepAccum -= stride;
         playFootstep(surface, speed);
       }
-    } else if (!grounded) {
+    } else if (!grounded || inVehicle) {
       stepAccum = 0;
     }
 
     // Subtle landing thud when touching down from a jump
-    if (grounded && !prevGrounded && !bike) {
+    if (grounded && !prevGrounded && !inVehicle) {
       playFootstep(surface, Math.max(3.8, speed));
     }
 

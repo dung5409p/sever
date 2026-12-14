@@ -90,6 +90,11 @@ const AVATAR = {
 const THEMES = ['courtyard', 'sunset', 'library', 'night'];
 const BADGES = ['none', 'book', 'ball', 'star', 'leaf'];
 const SHOP = {bread:10000, rice:20000, tea:8000};
+const SPECIAL_ITEMS = ['ak47', 'lighter', 'lambo', 'tank'];
+const SPECIAL_LABELS = {ak47:'AK-47', lighter:'Bật lửa Zippo', lambo:'Lamborghini', tank:'Xe tăng'};
+const VEHICLES = new Set(['bike', 'lambo', 'tank']);
+const HELD_ITEMS = new Set(['ak47', 'lighter']);
+const LAMBO_COLORS = new Set(['yellow', 'red', 'green', 'black', 'white']);
 
 function cleanAvatar(v){
   if(!v || typeof v !== 'object') fail(400, 'Diện mạo không hợp lệ.');
@@ -116,7 +121,16 @@ function cleanJpeg(v, maxChars){
 }
 
 const parseAvatar = s => { try{ return s ? JSON.parse(s) : null; }catch{ return null; } };
-const wallet = u => ({balance:u.balance, bread:u.bread, rice:u.rice, tea:u.tea});
+function parseGear(s){
+  let raw = null;
+  try{ raw = s ? JSON.parse(s) : null; }catch{}
+  const out = {};
+  if(raw && typeof raw === 'object'){
+    for(const k of SPECIAL_ITEMS) if(raw[k]) out[k] = 1;
+  }
+  return out;
+}
+const wallet = u => ({balance:u.balance, bread:u.bread, rice:u.rice, tea:u.tea, gear:parseGear(u.gear)});
 const profileCard = u => ({name:u.name ?? null, avatar:parseAvatar(u.avatar), className:u.class_name ?? null, entryYear:u.entry_year ?? null});
 const displayName = u => u.name || 'Người chơi';
 const canPlay = u => Boolean(u.avatar && u.name && (u.role === 'guest' || u.entry_year));
@@ -157,13 +171,23 @@ const games = createGames({presence, broadcast});
 
 function publicPlayer(p){
   const now = Date.now();
+  const vehicle = p.vehicle ?? (p.bike ? 'bike' : null);
   return {
     id:p.id, name:p.name, role:p.role, admin:p.admin, className:p.className, entryYear:p.entryYear, avatar:p.avatar,
-    x:p.x, y:p.y, z:p.z, map:p.map, seated:p.seated, bike:p.bike, wheelie:p.wheelie,
+    x:p.x, y:p.y, z:p.z, map:p.map, seated:p.seated, bike:vehicle === 'bike',
+    vehicle, held:p.held ?? null, lamboColor:p.lamboColor || 'yellow', turretYaw:p.turretYaw ?? 0,
+    wheelie:p.wheelie,
     emote:p.emoteUntil > now ? p.emote : null, emoteUntil:p.emoteUntil, positionTime:p.positionTime
   };
 }
-const sample = p => ({id:p.id, x:p.x, y:p.y, z:p.z, map:p.map, seated:p.seated, bike:p.bike, wheelie:p.wheelie, serverTime:p.positionTime});
+const sample = p => {
+  const vehicle = p.vehicle ?? (p.bike ? 'bike' : null);
+  return {
+    id:p.id, x:p.x, y:p.y, z:p.z, map:p.map, seated:p.seated, bike:vehicle === 'bike',
+    vehicle, held:p.held ?? null, lamboColor:p.lamboColor || 'yellow', turretYaw:p.turretYaw ?? 0,
+    wheelie:p.wheelie, serverTime:p.positionTime
+  };
+};
 
 function syncPresence(p, u){
   Object.assign(p, {
@@ -178,7 +202,8 @@ function joinPresence(u){
     const saved = Number.isFinite(u.x) && Number.isFinite(u.z) && u.map;
     p = {
       id:u.id, x:saved ? u.x : entrySpawn.x, y:saved ? u.y ?? 0 : entrySpawn.y, z:saved ? u.z : entrySpawn.z,
-      map:saved ? u.map : entrySpawn.map, seated:false, bike:false, wheelie:0, emote:null, emoteUntil:0,
+      map:saved ? u.map : entrySpawn.map, seated:false, bike:false, vehicle:null, held:null, lamboColor:'yellow', turretYaw:0,
+      wheelie:0, emote:null, emoteUntil:0,
       positionTime:now, lastActive:now, enteredAt:now, posDirty:false
     };
     presence.set(u.id, p);
@@ -318,9 +343,17 @@ api('POST', 'move', 'player', ({player:p, body}) => {
   if(![x, y, z, wheelie].every(Number.isFinite) || Math.abs(x) > 250 || Math.abs(z) > 250 || y < -2 || y > 30)
     fail(400, 'Vị trí không hợp lệ.');
   const map = typeof body.map === 'string' && MAP_TAG.test(body.map) ? body.map : p.map;
+  const vehicle = VEHICLES.has(body.vehicle) ? body.vehicle : (body.bike ? 'bike' : null);
+  const held = HELD_ITEMS.has(body.held) ? body.held : null;
+  const lamboColor = LAMBO_COLORS.has(body.lamboColor) ? body.lamboColor : (p.lamboColor || 'yellow');
+  const rawTurret = Number(body.turretYaw ?? 0);
+  const turretYaw = Number.isFinite(rawTurret)
+    ? Math.round(Math.atan2(Math.sin(rawTurret), Math.cos(rawTurret)) * 1000) / 1000
+    : 0;
   Object.assign(p, {
     x:Math.round(x * 100) / 100, y:Math.round(y * 100) / 100, z:Math.round(z * 100) / 100, map,
-    seated:Boolean(body.seated), bike:Boolean(body.bike), wheelie:Math.max(0, Math.min(1, Math.round(wheelie * 20) / 20)),
+    seated:Boolean(body.seated), bike:vehicle === 'bike', vehicle, held, lamboColor, turretYaw,
+    wheelie:Math.max(0, Math.min(1, Math.round(wheelie * 20) / 20)),
     positionTime:Date.now(), posDirty:true
   });
   pendingMoves.set(p.id, sample(p));
@@ -475,6 +508,57 @@ api('POST', 'friend-action', 'session', ({user, body}) => {
 api('GET', 'game-state', 'player', ({player, url}) => games.state(player.id, url.searchParams.get('game')));
 api('POST', 'game-action', 'player', ({player, body}) => games.action(player.id, String(body.game), String(body.action), body));
 
+// ----- Lệnh đặc biệt (E+O+P Command Console) -----
+api('POST', 'cmd', 'player', ({user, body}) => {
+  if(!auth.isAdminUser(user) && !auth.devLogin) fail(403, 'Bạn không có quyền dùng khung lệnh đặc biệt.');
+  const action = String(body.action ?? '');
+  if(action === 'money'){
+    const amount = Number(body.amount);
+    if(!Number.isInteger(amount) || amount < 0 || amount > 999_999_999_999)
+      fail(400, 'Số tiền không hợp lệ (0..999.999.999.999).');
+    const u = store.updateUser(user.id, {balance: amount});
+    return {ok: true, wallet: wallet(u), message: `Đã đặt số dư ví: ${amount.toLocaleString('vi-VN')} đ.`};
+  }
+  if(action === 'give'){
+    const item = String(body.item ?? '').toLowerCase();
+    if(item === 'all' || SPECIAL_ITEMS.includes(item)){
+      const granted = item === 'all' ? [...SPECIAL_ITEMS] : [item];
+      const u = store.tx(() => {
+        const cur = store.getUser(user.id);
+        const gear = parseGear(cur.gear);
+        for(const k of granted) gear[k] = 1;
+        return store.updateUser(cur.id, {gear: JSON.stringify(gear)});
+      });
+      const gear = parseGear(u.gear);
+      const message = item === 'all'
+        ? 'Đã mở khóa toàn bộ trang bị 3D: AK-47, Bật lửa Zippo, Lamborghini, Xe tăng!'
+        : `Đã nhận trang bị 3D: ${SPECIAL_LABELS[item] ?? item}.`;
+      return {ok: true, wallet: wallet(u), gear, granted, message};
+    }
+    if(!Object.hasOwn(SHOP, item)) fail(400, 'Vật phẩm hợp lệ: bread, rice, tea, ak47, lighter, lambo, tank, all.');
+    const qty = body.qty === undefined ? 1 : Number(body.qty);
+    if(!Number.isInteger(qty) || qty < 1 || qty > 20) fail(400, 'Số lượng không hợp lệ (1..20).');
+    const u = store.tx(() => {
+      const cur = store.getUser(user.id);
+      const next = Math.max(0, Math.min(20, (cur[item] ?? 0) + qty));
+      return store.updateUser(cur.id, {[item]: next});
+    });
+    return {ok: true, wallet: wallet(u), message: `Đã thêm ${item} (hiện có ${u[item]}/20).`};
+  }
+  if(action === 'notice'){
+    const notice = text(body.text, {max: 180, label: 'Thông báo'});
+    store.setSetting('notice', notice);
+    return {ok: true, notice, message: notice ? `Đã đặt thông báo trường: "${notice}".` : 'Đã xóa thông báo trường.'};
+  }
+  if(action === 'players'){
+    return {
+      ok: true,
+      players: [...presence.values()].map(p => ({id: p.id, name: p.name, role: p.role, x: p.x, y: p.y, z: p.z, map: p.map}))
+    };
+  }
+  fail(400, 'Lệnh máy chủ không hợp lệ.');
+});
+
 // ----- Quản trị -----
 api('GET', 'admin', 'admin', ({user}) => ({
   adminId:user.id,
@@ -576,7 +660,7 @@ const MIME = {
   '.json':'application/json; charset=utf-8', '.svg':'image/svg+xml', '.png':'image/png', '.webp':'image/webp',
   '.jpg':'image/jpeg', '.ico':'image/x-icon', '.txt':'text/plain; charset=utf-8', '.webmanifest':'application/manifest+json',
   '.splat':'application/octet-stream', '.ksplat':'application/octet-stream', '.spz':'application/octet-stream',
-  '.glb':'model/gltf-binary', '.wasm':'application/wasm', '.hdr':'image/vnd.radiance'
+  '.glb':'model/gltf-binary', '.fbx':'application/octet-stream', '.wasm':'application/wasm', '.hdr':'image/vnd.radiance'
 };
 const HIDDEN = new Set(['mock-server.cjs', 'server.js', 'package.json', 'README.md']);
 const ALIAS = {'/':'index.html', '/admin':'admin.html', '/privacy':'privacy'};

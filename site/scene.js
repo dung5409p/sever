@@ -13,6 +13,7 @@ import {
   getGroundY, floorOfY, findRoomAt, getCutaway, free, zoneAt, route
 } from '/campus.js';
 import {createCharacter, updateCharacter} from '/character.js';
+import {createMixamoCharacterSystem} from '/mixamo-character.js';
 import {createSportsSystem} from '/sports.js';
 import {createAtmosphereSystem} from '/atmosphere.js';
 import {createCampusShader} from '/campus-shader.js';
@@ -60,6 +61,11 @@ export function makeScene(T, root, onEvent = () => {}){
   const postfx=createPostFX(T,renderer,scene);
   const audio=createCampusAudio();
   const splatLayer=createSplatLayer(T,renderer,scene);
+  const mixamoSystem=createMixamoCharacterSystem(T);
+  let avatarStyle='mixamo';
+  void mixamoSystem.init().then(res=>{
+    onEvent({type:'mixamo-status',status:mixamoSystem.getStatus(),result:res});
+  });
   let splatWanted=mobile?'off':'hybrid';
   let splatLoadPromise=null;
   function ensureSplatLoaded(){
@@ -2338,6 +2344,10 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
     isMuted(){return audio.isMuted();},
     setMuted(m){audio.setMuted(m);},
     triggerAudio(name){audio.trigger(name);},
+    triggerTankPuff(playerId){
+      const actor = people.get(playerId);
+      actor?.vehicles?.tank?.triggerPuff?.();
+    },
     getSplatMode(){return splatWanted;},
     getSplatStatus(){return splatLayer.getStatus();},
     setSplatMode(mode){
@@ -2355,6 +2365,39 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
     setTimeMode(m){ atmosphere.setTimeMode(m); },
     getWeather(){ return atmosphere.getWeather(); },
     setWeather(w){ atmosphere.setWeather(w); },
+    getAvatarStyle(){ return (avatarStyle === 'mixamo' && mixamoSystem.isAvailable()) ? 'mixamo' : 'classic'; },
+    getMixamoStatus(){ return mixamoSystem.getStatus(); },
+    async setAvatarStyle(style){
+      if(style !== 'mixamo' && style !== 'classic'){
+        return {ok:false, style:this.getAvatarStyle(), message:`Kiểu nhân vật không hợp lệ: ${style}`};
+      }
+      if(style === 'classic'){
+        avatarStyle = 'classic';
+        for(const actor of people.values()){
+          actor.rig.visible = true;
+          if(actor.mixamo) actor.mixamo.group.visible = false;
+        }
+        return {ok:true, style:'classic', message:'Đã chuyển sang nhân vật 3D thủ công (Classic).'};
+      }
+      avatarStyle = 'mixamo';
+      await mixamoSystem.init();
+      if(!mixamoSystem.isAvailable()){
+        return {
+          ok:false,
+          style:'classic',
+          message:'Chưa có file .fbx Mixamo trong /assets/mixamo/ — đang dùng nhân vật 3D thủ công (Classic).'
+        };
+      }
+      for(const actor of people.values()){
+        if(!actor.mixamo){
+          const lookObj = actor.look ? JSON.parse(actor.look) : {};
+          actor.mixamo = mixamoSystem.createInstance(lookObj || {});
+          actor.mixamo.group.visible = false;
+          actor.bikeTilt.add(actor.mixamo.group);
+        }
+      }
+      return {ok:true, style:'mixamo', message:'Đã bật nhân vật Mixamo 3D Rigged.'};
+    },
     setRoomBoard(rm, text){ rm.boardText = text; renderLiveBoard(rm); },
     showHunt,
     setMatch(id,state){sports.setMatch(id,state);},
@@ -2474,7 +2517,8 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
 
       if(first && self){
         const seat=self.seated?findOccupiedSeat(self.x,self.z,self.y??0):null;
-        const eyeH = self.seated ? (seatProfile[seat?.kind]?.height??.50)+.75 : self.bike ? 1.43 : 1.40;
+        const veh = self.vehicle ?? (self.bike ? 'bike' : null);
+        const eyeH = self.seated ? (seatProfile[seat?.kind]?.height??.50)+.75 : veh === 'tank' ? 2.15 : veh === 'lambo' ? 1.08 : veh === 'bike' ? 1.43 : 1.40;
         eyes.position.set(self.x, (self.y ?? 0) + eyeH, self.z);
         eyes.lookAt(self.x - Math.sin(angle), eyes.position.y + Math.tan(pitch), self.z - Math.cos(angle));
       } else {
@@ -2491,8 +2535,12 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
         present.add(p.id);
         let actor = people.get(p.id);
         if(actor?.look !== JSON.stringify(p.avatar ?? null)){
-          if(actor){ scene.remove(actor.body); actor.label.remove(); }
-          actor = createCharacter(T, p, root, scene);
+          if(actor){
+            scene.remove(actor.body);
+            actor.label.remove();
+            if(actor.mixamo) mixamoSystem.disposeInstance(actor.mixamo);
+          }
+          actor = createCharacter(T, p, root, scene, mixamoSystem);
           actor.look = JSON.stringify(p.avatar ?? null);
           people.set(p.id, actor);
         }
@@ -2509,10 +2557,19 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
           first, dt, t, camera, projected,
           findSeat:findOccupiedSeat,
           getSurfaceY: getGroundY,
-          nightAmt: skyFrame.night
+          nightAmt: skyFrame.night,
+          isNight: skyFrame.night > 0.25,
+          avatarStyle,
+          mixamoSystem,
+          T
         });
       }
-      for(const [id, a] of people) if(!present.has(id)){ scene.remove(a.body); a.label.remove(); people.delete(id); }
+      for(const [id, a] of people) if(!present.has(id)){
+        scene.remove(a.body);
+        a.label.remove();
+        if(a.mixamo) mixamoSystem.disposeInstance(a.mixamo);
+        people.delete(id);
+      }
       realWater.update(realism && !splatOnly,quality,atmosphere.getWeather(),camera,t,dt,lite);
       splatLayer.update(camera);
       // Cập nhật âm thanh 3D (bước chân theo bề mặt, xe đạp, gió/chim/mưa/dế, đài phun nước!)
@@ -2527,6 +2584,7 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
           speed:self.speed ?? 0,
           grounded:Math.abs(sy - gY) < 0.12 && !self.seated,
           bike:Boolean(self.bike),
+          vehicle:self.vehicle ?? (self.bike ? 'bike' : null),
           wheelie:self.wheelie ?? 0,
           surface:surf,
           isNight:skyFrame.night > 0.45,

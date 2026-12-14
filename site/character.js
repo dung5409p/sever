@@ -2,8 +2,20 @@ import {createAdminBadge} from '/social-tools.js';
 import {cohortCode} from '/school.js';
 import {seatProfile} from '/campus.js';
 import {avatarDefaults, skinTones, hairTones, uniformAccents} from '/student.js';
+import {createSpecialItemsFactory} from '/special-items.js';
 
 const texCache = new Map();
+let specialItemsFactory = null;
+function getSpecialFactory(T){
+  if(!specialItemsFactory) specialItemsFactory = createSpecialItemsFactory(T);
+  return specialItemsFactory;
+}
+function stripBoneNamespace(name){
+  return String(name || '')
+    .replace(/^.*:/, '')
+    .replace(/^mixamorig\d*_?/i, '')
+    .toLowerCase();
+}
 
 // Body joints from the supplied FBX bind pose, in centimeters, averaged left/right.
 // Facial and finger controls are omitted from the game rig.
@@ -377,7 +389,7 @@ function getSharedGeos(T){
   return sharedGeos;
 }
 
-export function createCharacter(T, player, root, scene){
+export function createCharacter(T, player, root, scene, mixamoSystem = null){
   const outfit = player.avatar ?? avatarDefaults;
   const skinHex = skinTones[outfit.skin] ?? '#ffd9c3';
   const hairHex = hairTones[outfit.hairColor] ?? '#3b2f2f';
@@ -488,6 +500,7 @@ export function createCharacter(T, player, root, scene){
   }
 
   const arms = [], elbows = [], hips = [], knees = [];
+  let rightWrist = null;
   for(const side of [-1, 1]){
     const suffix = side < 0 ? '_r' : '_l';
     const shoulderX = (female ? 1.27 : 1.39) * bindPose.shoulder[0] * rigScale;
@@ -502,6 +515,7 @@ export function createCharacter(T, player, root, scene){
     addM(new T.SphereGeometry(.038, 12, 10), forearmMat, 0, 0, 0, elbow, false);
     addM(forearmGeo, forearmMat, 0, -forearmLength * .5, 0, elbow);
     const wrist = joint('hand' + suffix, elbow, 0, -forearmLength);
+    if(side < 0) rightWrist = wrist;
     const hand = addM(new T.SphereGeometry(.037, 12, 10), skinMat, 0, -.014, .007, wrist, false);
     hand.scale.set(.93, 1.15, .84);
     arms.push(shoulder); elbows.push(elbow);
@@ -647,25 +661,67 @@ export function createCharacter(T, player, root, scene){
   const startY = player.y ?? 0;
   body.position.set(player.x, startY, player.z);
 
+  const classicHandMount = new T.Group();
+  classicHandMount.name = 'classic-right-hand-mount';
+  classicHandMount.position.set(0, -0.022, 0.012);
+  rightWrist.add(classicHandMount);
+
+  const mixamoHandMount = new T.Group();
+  mixamoHandMount.name = 'mixamo-right-hand-mount';
+  mixamoHandMount.visible = false;
+  bikeTilt.add(mixamoHandMount);
+
+  let mixamo = null;
+  if(mixamoSystem){
+    mixamo = mixamoSystem.createInstance(outfit);
+    mixamo.group.visible = false;
+    bikeTilt.add(mixamo.group);
+  }
+
   return {
-    body, rig, torso, head, hairDynamic, hips, knees, arms, elbows,
+    _T: T,
+    body, bikeTilt, rig, torso, head, hairDynamic, hips, knees, arms, elbows,
+    classicHandMount, mixamoHandMount, mixamoRightHand: null,
+    handSync: {
+      inv: new T.Matrix4(),
+      rel: new T.Matrix4(),
+      scale: new T.Vector3(),
+      armLiftQ: new T.Quaternion().setFromAxisAngle(new T.Vector3(0, 0, 1), -0.18),
+      foreLiftQ: new T.Quaternion().setFromAxisAngle(new T.Vector3(0, 0, 1), -0.95)
+    },
+    props: { ak47: null, lighter: null },
+    vehicles: { lambo: null, tank: null },
+    lamboColor: null,
     faceMat, faceOpenT, faceBlinkT, blinkTimer: 2.5 + Math.random() * 2.5, isBlinking: false,
     bike:{group:bikeGroup, wheels:[wFront, wBack], tilt:bikeTilt, pitch:0, headLensMat, tailLightMat, headBeam, beamMat},
+    mixamo, outfit,
     phase:0, yaw:0, prevY:startY, landSquash:0,
     label, labelText, adminBadge, look:JSON.stringify(outfit)
   };
 }
 
-// Cập nhật dáng đi, chạy, nhảy, tiếp đất, ngồi, đạp xe, đèn xe ban đêm, chớp mắt & bay tóc
-export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected, findSeat, getSurfaceY, nightAmt = 0}){
+// Cập nhật dáng đi, chạy, nhảy, tiếp đất, ngồi, đạp xe, xe đặc biệt, vật phẩm cầm tay & chớp mắt
+export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected, findSeat, getSurfaceY, nightAmt = 0, isNight = nightAmt > 0.25, avatarStyle = 'mixamo', mixamoSystem = null, T = null}){
   const {body, rig, torso, head, hairDynamic, hips, knees, arms, elbows, bike, label} = actor;
+  const Three = T || actor._T;
+  const vehicle = p.vehicle ?? (p.bike ? 'bike' : null);
+  const onBike = vehicle === 'bike' && !p.seated;
+  const onLambo = vehicle === 'lambo' && !p.seated;
+  const onTank = vehicle === 'tank' && !p.seated;
+  const inClosedVehicle = onLambo || onTank;
 
-  // Chớp mắt tự nhiên mỗi 3–5 giây
-  actor.blinkTimer -= dt;
-  if(actor.blinkTimer <= 0){
-    actor.isBlinking = !actor.isBlinking;
-    actor.faceMat.map = actor.isBlinking ? actor.faceBlinkT : actor.faceOpenT;
-    actor.blinkTimer = actor.isBlinking ? 0.13 : (2.8 + Math.random() * 2.4);
+  const useMixamo = avatarStyle === 'mixamo' && Boolean(actor.mixamo?.ready && mixamoSystem);
+  rig.visible = !useMixamo && !inClosedVehicle;
+  if(actor.mixamo) actor.mixamo.group.visible = useMixamo && !inClosedVehicle;
+
+  // Chớp mắt tự nhiên mỗi 3–5 giây (chỉ khi hiển thị nhân vật thủ công)
+  if(!useMixamo && !inClosedVehicle){
+    actor.blinkTimer -= dt;
+    if(actor.blinkTimer <= 0){
+      actor.isBlinking = !actor.isBlinking;
+      actor.faceMat.map = actor.isBlinking ? actor.faceBlinkT : actor.faceOpenT;
+      actor.blinkTimer = actor.isBlinking ? 0.13 : (2.8 + Math.random() * 2.4);
+    }
   }
 
   const targetY = p.y !== undefined ? p.y : getSurfaceY(p.x, p.z, body.position.y);
@@ -695,8 +751,8 @@ export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected
   const velocity = isMe && p.speed !== undefined ? p.speed : (snap ? 0 : dist2D * speedBlend / Math.max(dt, 0.001));
   const moving = velocity > 0.18 && !p.seated;
   const running = velocity > 5.8;
-  const onBike = Boolean(p.bike && !p.seated);
 
+  let lamboSteer = 0;
   if(p.seated){
     actor.yaw = activeSeat?.yaw ?? 0;
   } else if(moving){
@@ -704,7 +760,9 @@ export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected
     let diff = desired - actor.yaw;
     while(diff >  Math.PI) diff -= Math.PI * 2;
     while(diff < -Math.PI) diff += Math.PI * 2;
-    actor.yaw += diff * Math.min(1, dt * 14);
+    lamboSteer = Math.max(-0.45, Math.min(0.45, diff * 1.6));
+    const turnRate = onLambo ? 11 : onTank ? 8.5 : 14;
+    actor.yaw += diff * Math.min(1, dt * turnRate);
   }
   body.rotation.y = actor.yaw;
 
@@ -726,6 +784,70 @@ export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected
   bike.headBeam.visible = beamOn;
   if(beamOn) bike.beamMat.opacity = Math.min(0.24, nightAmt * 0.24);
 
+  // Lazy-create & update Lamborghini supercar
+  if(onLambo){
+    const color = p.lamboColor || 'yellow';
+    if(!actor.vehicles.lambo){
+      actor.vehicles.lambo = getSpecialFactory(Three).createLamborghini(color);
+      actor.lamboColor = color;
+      body.add(actor.vehicles.lambo.group);
+    } else if(actor.lamboColor !== color){
+      actor.vehicles.lambo.setColor(color);
+      actor.lamboColor = color;
+    }
+    actor.vehicles.lambo.group.visible = true;
+    actor.vehicles.lambo.update({
+      speed: moving ? velocity : 0,
+      steer: lamboSteer,
+      dt, t, isNight
+    });
+  } else if(actor.vehicles.lambo){
+    actor.vehicles.lambo.group.visible = false;
+  }
+
+  // Lazy-create & update Main Battle Tank
+  if(onTank){
+    if(!actor.vehicles.tank){
+      actor.vehicles.tank = getSpecialFactory(Three).createTank();
+      body.add(actor.vehicles.tank.group);
+    }
+    actor.vehicles.tank.group.visible = true;
+    actor.vehicles.tank.update({
+      speed: moving ? velocity : 0,
+      turretYaw: p.turretYaw ?? 0,
+      dt, t, isNight
+    });
+  } else if(actor.vehicles.tank){
+    actor.vehicles.tank.group.visible = false;
+  }
+
+  const emote = p.emote && p.emoteEnd > t * 1000 && !p.seated && !onBike && !inClosedVehicle && !inAir;
+  if(!inClosedVehicle){
+    if(useMixamo){
+      actor.mixamo.group.position.y = p.seated ? Math.max(-0.22, (seating?.height ?? 0.50) - 0.52) : onBike ? 0.24 : 0;
+      mixamoSystem.updateInstance(actor.mixamo, {
+        speed: velocity,
+        grounded: !inAir,
+        vy,
+        seated: Boolean(p.seated),
+        bike: onBike,
+        emote: emote ? p.emote : null,
+        dt
+      });
+      if(!actor.mixamoRightHand && actor.mixamo?.root){
+        actor.mixamo.root.traverse(obj => {
+          if(!actor.mixamoRightHand && obj.isBone && stripBoneNamespace(obj.name) === 'righthand'){
+            actor.mixamoRightHand = obj;
+          }
+        });
+      }
+      if(p.held === 'lighter' && !emote && !p.seated && !onBike && !(first && isMe) && actor.mixamoRightHand){
+        const fore = actor.mixamoRightHand.parent;
+        const arm = fore?.parent;
+        if(arm?.isBone) arm.quaternion.multiply(actor.handSync.armLiftQ);
+        if(fore?.isBone) fore.quaternion.multiply(actor.handSync.foreLiftQ);
+      }
+    } else {
   if(moving) actor.phase += Math.min(velocity, 12) * dt * (running ? 2.65 : 3.05);
   else actor.phase += dt * 2.2;
 
@@ -742,7 +864,6 @@ export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected
 
   for(const hip of hips) hip.rotation.z = 0;
   head.rotation.z = 0;
-  const emote = p.emote && p.emoteEnd > t * 1000 && !p.seated && !onBike && !inAir;
   if(emote){
     const beat = t * 9;
     rig.position.y = 0;
@@ -864,9 +985,82 @@ export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected
       elbows[i].rotation.x = -0.10;
     }
   }
+    if((p.held === 'ak47' || p.held === 'lighter') && !emote && !p.seated && !onBike){
+      const walkBob = moving ? Math.sin(actor.phase) * 0.065 : Math.sin(t * 2.0) * 0.015;
+      arms[0].rotation.x = (p.held === 'ak47' ? -0.48 : -0.52) + walkBob;
+      arms[0].rotation.z = p.held === 'ak47' ? -0.14 : -0.18;
+      elbows[0].rotation.x = p.held === 'ak47' ? -0.88 : -0.86;
+    }
+  }
+  }
+
+  // Lazy-create, mount, and update handheld 3D props (ak47, lighter)
+  const heldItem = (!inClosedVehicle && !(first && isMe) && (p.held === 'ak47' || p.held === 'lighter')) ? p.held : null;
+  if(actor.props.ak47 && heldItem !== 'ak47') actor.props.ak47.group.visible = false;
+  if(actor.props.lighter && heldItem !== 'lighter'){
+    actor.props.lighter.setActive(false);
+    actor.props.lighter.group.visible = false;
+  }
+  if(heldItem){
+    if(!actor.props[heldItem]){
+      const factory = getSpecialFactory(Three);
+      actor.props[heldItem] = heldItem === 'ak47' ? factory.createAK47() : factory.createLighter();
+    }
+    if(useMixamo && !actor.mixamoRightHand && actor.mixamo?.root){
+      actor.mixamo.root.traverse(obj => {
+        if(!actor.mixamoRightHand && obj.isBone && stripBoneNamespace(obj.name) === 'righthand'){
+          actor.mixamoRightHand = obj;
+        }
+      });
+    }
+    const usingMixamoMount = useMixamo && Boolean(actor.mixamoRightHand);
+    if(usingMixamoMount){
+      actor.bikeTilt.updateMatrixWorld(true);
+      actor.handSync.inv.copy(actor.bikeTilt.matrixWorld).invert();
+      actor.handSync.rel.multiplyMatrices(actor.handSync.inv, actor.mixamoRightHand.matrixWorld);
+      actor.handSync.rel.decompose(actor.mixamoHandMount.position, actor.mixamoHandMount.quaternion, actor.handSync.scale);
+      actor.mixamoHandMount.scale.set(1, 1, 1);
+      actor.mixamoHandMount.visible = true;
+    } else {
+      actor.mixamoHandMount.visible = false;
+    }
+    const targetMount = usingMixamoMount ? actor.mixamoHandMount : actor.classicHandMount;
+    const prop = actor.props[heldItem];
+    if(prop.group.parent !== targetMount) targetMount.add(prop.group);
+    prop.group.visible = true;
+    if(heldItem === 'ak47'){
+      if(usingMixamoMount){
+        prop.group.position.set(0.024, 0.068, -0.015);
+        prop.group.rotation.set(-2.8725, 0.9739, -0.2243);
+      } else {
+        prop.group.position.set(0, -0.01, 0.02);
+        prop.group.rotation.set(-(arms[0].rotation.x + elbows[0].rotation.x), -0.14, 0);
+      }
+    } else {
+      if(usingMixamoMount){
+        actor.mixamoHandMount.quaternion.identity();
+        prop.group.position.set(-0.02, -0.015, 0.045);
+        prop.group.rotation.set(0.10, -0.25, 0);
+      } else {
+        prop.group.position.set(0, 0.0, 0.025);
+        prop.group.rotation.set(-(arms[0].rotation.x + elbows[0].rotation.x), 0, 0);
+      }
+      prop.setActive(true);
+      prop.update(t, isNight);
+    }
+  } else {
+    actor.mixamoHandMount.visible = false;
+  }
 
   body.visible = !(first && isMe);
-  projected.set(body.position.x, body.position.y + rig.position.y + hipHeight + head.position.y + .61, body.position.z).project(camera);
+  const labelHeight = onTank
+    ? 2.65
+    : onLambo
+      ? 1.85
+      : useMixamo
+        ? (p.seated ? (seating?.height ?? 0.50) + 1.15 : (actor.outfit?.gender === 'female' ? 1.85 : 1.91))
+        : (rig.position.y + hipHeight + head.position.y + .61);
+  projected.set(body.position.x, body.position.y + labelHeight, body.position.z).project(camera);
   label.hidden = !body.visible || projected.z > 1 || projected.z < -1;
   label.style.left = (projected.x * 0.5 + 0.5) * 100 + '%';
   label.style.top  = (0.5 - projected.y * 0.5) * 100 + '%';

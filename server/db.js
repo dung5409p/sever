@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS users(
   bread         INTEGER NOT NULL DEFAULT 0,
   rice          INTEGER NOT NULL DEFAULT 0,
   tea           INTEGER NOT NULL DEFAULT 0,
+  gear          TEXT NOT NULL DEFAULT '{}',
   allowance_day TEXT,
   x REAL, y REAL, z REAL, map TEXT,
   is_admin      INTEGER NOT NULL DEFAULT 0,
@@ -94,6 +95,10 @@ export function openDb(file){
   fs.mkdirSync(path.dirname(file), {recursive:true});
   const db = new DatabaseSync(file);
   db.exec(SCHEMA);
+  const userCols = db.prepare('PRAGMA table_info(users)').all();
+  if(!userCols.some(c => c.name === 'gear')){
+    db.exec("ALTER TABLE users ADD COLUMN gear TEXT NOT NULL DEFAULT '{}'");
+  }
   const cache = new Map();
   // Cache prepared statements theo câu SQL.
   const st = sql => {

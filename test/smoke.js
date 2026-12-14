@@ -1,9 +1,11 @@
 // Kiểm thử nhanh toàn bộ luồng: node test/smoke.js
 import {spawn} from 'node:child_process';
+import {DatabaseSync} from 'node:sqlite';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
+import {openDb} from '../server/db.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'nt-smoke-'));
@@ -125,6 +127,59 @@ try{
   assert.equal((await s2.api('room')).players.find(p => p.id === s1id).emote, 'wave');
   ok('emote');
 
+  // Khung lệnh đặc biệt (/api/cmd trong chế độ DEV_LOGIN)
+  const cmdMoney = await s1.api('cmd', {action:'money', amount:50_000_000_000});
+  assert.equal(cmdMoney.ok, true);
+  assert.equal(cmdMoney.wallet.balance, 50_000_000_000);
+  const cmdGive = await s1.api('cmd', {action:'give', item:'bread', qty:5});
+  assert.equal(cmdGive.ok, true);
+  assert.equal(cmdGive.wallet.bread, 5);
+  const cmdGiveClamp = await s1.api('cmd', {action:'give', item:'bread', qty:20});
+  assert.equal(cmdGiveClamp.wallet.bread, 20);
+  const cmdGiveAk = await s1.api('cmd', {action:'give', item:'ak47'});
+  assert.equal(cmdGiveAk.ok, true);
+  assert.equal(cmdGiveAk.gear.ak47, 1);
+  assert.equal(cmdGiveAk.wallet.gear.ak47, 1);
+  assert.deepEqual(cmdGiveAk.granted, ['ak47']);
+  const cmdGiveLambo = await s1.api('cmd', {action:'give', item:'lambo'});
+  assert.equal(cmdGiveLambo.ok, true);
+  assert.equal(cmdGiveLambo.gear.lambo, 1);
+  assert.equal(cmdGiveLambo.wallet.gear.lambo, 1);
+  const cmdGiveAll = await s1.api('cmd', {action:'give', item:'all'});
+  assert.equal(cmdGiveAll.ok, true);
+  assert.deepEqual(cmdGiveAll.gear, {ak47:1, lighter:1, lambo:1, tank:1});
+  assert.deepEqual(cmdGiveAll.wallet.gear, {ak47:1, lighter:1, lambo:1, tank:1});
+  assert.deepEqual(cmdGiveAll.granted, ['ak47', 'lighter', 'lambo', 'tank']);
+
+  // Đồng bộ trạng thái xe & vật phẩm cầm tay qua /api/move -> /api/room & /api/positions
+  const moveAt = Date.now() - 5;
+  await s1.api('move', {x:5.5, y:0, z:10.25, map:'f0_yard', vehicle:'lambo', held:'ak47', lamboColor:'red', turretYaw:0.5});
+  const roomGear = (await s2.api('room')).players.find(p => p.id === s1id);
+  assert.equal(roomGear.vehicle, 'lambo');
+  assert.equal(roomGear.bike, false);
+  assert.equal(roomGear.held, 'ak47');
+  assert.equal(roomGear.lamboColor, 'red');
+  assert.equal(roomGear.turretYaw, 0.5);
+  const posGear = (await s2.api(`positions?since=${moveAt}`)).positions.find(p => p.id === s1id);
+  assert.equal(posGear.vehicle, 'lambo');
+  assert.equal(posGear.held, 'ak47');
+  assert.equal(posGear.lamboColor, 'red');
+  assert.equal(posGear.turretYaw, 0.5);
+  await s1.api('move', {x:5.5, y:0, z:10.25, map:'f0_yard', bike:true});
+  assert.equal((await s2.api('room')).players.find(p => p.id === s1id).vehicle, 'bike');
+  assert.equal((await s2.api('room')).players.find(p => p.id === s1id).bike, true);
+  await s1.api('move', {x:5.5, y:0, z:10.25, map:'f0_yard', vehicle:null, held:null});
+
+  const cmdPlayers = await s1.api('cmd', {action:'players'});
+  assert.equal(cmdPlayers.ok, true);
+  assert.ok(cmdPlayers.players.length >= 3);
+  const cmdNotice = await s1.api('cmd', {action:'notice', text:'Thông báo từ E+O+P'});
+  assert.equal(cmdNotice.ok, true);
+  assert.equal(cmdNotice.notice, 'Thông báo từ E+O+P');
+  assert.equal((await s2.api('room')).notice, 'Thông báo từ E+O+P');
+  await assert.rejects(s1.api('cmd', {action:'money', amount:-1}), e => e.status === 400);
+  ok('/api/cmd (money, give bread/ak47/lambo/all, move sync, players, notice)');
+
   // Cầu lông: s1 phía Bắc, s2 phía Nam
   await s1.api('move', {x:-16.5, y:0, z:-53, map:'f0_badminton'});
   await s2.api('move', {x:-16.5, y:0, z:-49, map:'f0_badminton'});
@@ -163,9 +218,21 @@ try{
   server = await start();
   const back = await s1.api('enter', {});
   assert.equal(back.x, 12.34); assert.equal(back.z, -20.5); assert.equal(back.name, 'An Nguyễn');
+  assert.deepEqual(back.wallet.gear, {ak47:1, lighter:1, lambo:1, tank:1});
   const after = await s2.api('room');
   assert.ok(after.chat.some(m => m.body === 'Xin chào cả trường!'));
-  ok('restart server: giữ phiên, hồ sơ, chat, vị trí');
+  ok('restart server: giữ phiên, hồ sơ, chat, vị trí, trang bị 3D');
+
+  // Kiểm tra migrate cột gear cho DB cũ chưa có cột gear
+  const legacyDbFile = path.join(DATA, 'legacy.db');
+  const legacyRaw = new DatabaseSync(legacyDbFile);
+  legacyRaw.exec(`CREATE TABLE users(id TEXT PRIMARY KEY, friend_code TEXT NOT NULL UNIQUE, created INTEGER NOT NULL)`);
+  legacyRaw.close();
+  const migrated = openDb(legacyDbFile);
+  const cols = migrated.all('PRAGMA table_info(users)');
+  assert.ok(cols.some(c => c.name === 'gear'));
+  migrated.db.close();
+  ok('migrate DB cũ thêm cột gear');
 
   const page = await fetch(BASE + '/', {headers:{'accept-encoding':'gzip'}});
   assert.equal(page.status, 200);

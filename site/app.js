@@ -1,6 +1,6 @@
 import {huntRoomId,huntItems,sportCourts,sportSide} from '/campus-games.js';
 import {
-  FLOOR_H, stalls, mailSpot, tableSpot, campusSpots, worldActions,
+  FLOOR_H, stalls, mailSpot, tableSpot, classrooms, campusSpots, worldActions,
   zoneAt, floorOfY, findRoomAt, getGroundY, free, route, isGateClosed, setGateClosed, makeScene
 } from '/scene.js';
 import {canReachSeat,findReachableSeat,findSeatExit} from '/campus.js';
@@ -9,6 +9,7 @@ import {entrySpawn} from '/school.js';
 import {setupStudent} from '/student.js';
 import {setupProfiles} from '/profiles.js';
 import {setupAdmin} from '/social-tools.js';
+import {setupCommandConsole, isChordActive} from '/command-console.js';
 
 const get = id => document.getElementById(id);
 const keys = new Set();
@@ -23,6 +24,8 @@ let watchedCourt=null, courtEpoch=0, lastCourtRead=0, courtBusy=false;
 const enrolledCourts=new Set();
 let toastTimer, lastTime = performance.now(), lastMove = 0, shownHint = '', shownArea = '';
 let first=false,seatReturn=null,ridingBike=false,wheelieUntil=0;
+let activeVehicle=null,activeHeld=null,lamboColor='yellow';
+let speedScale=1,flyMode=false;
 let lastDraw=0,nextDraw=0,lastClock=0;
 let sampleAt=0,draws=0,stableSamples=0,sampleRate=0,lastHud=-Infinity;
 
@@ -148,7 +151,8 @@ function applyMotion(positions,serverTime){
     if(id===me?.id||!Number.isFinite(sampleTime))continue;
     const player=byId.get(id);
     if(sampleTime<(player?.positionTime??0)||sampleTime<(motionSamples.get(id)?.positionTime??0))continue;
-    Object.assign(point,{y:y??undefined,bike:!!bike,positionTime:sampleTime});
+    const vehicle = point.vehicle ?? (bike ? 'bike' : null);
+    Object.assign(point,{y:y??undefined,bike:vehicle==='bike',vehicle,positionTime:sampleTime});
     motionSamples.set(id,{point,positionTime:sampleTime,receivedAt:now});
     if(player)Object.assign(player,point);
     motionActiveUntil=now+1250;
@@ -254,7 +258,12 @@ const studentSetup=setupStudent({get, api, onSession(session){
 }, onEnter(player, avatar){
   if(!player){ if(me) me.avatar = avatar; return; }
   const floor=Number(/^f([0-3])_/.exec(player.map??'')?.[1]??0);
-  me=Object.assign(player,{y:player.y??floor*FLOOR_H,vx:0,vy:0,vz:0,speed:0,facing:0,bike:false});
+  activeVehicle=null;activeHeld=null;lamboColor=player.lamboColor||'yellow';ridingBike=false;
+  me=Object.assign(player,{
+    y:player.y??floor*FLOOR_H,vx:0,vy:0,vz:0,speed:0,facing:0,
+    bike:false,vehicle:null,held:null,lamboColor,turretYaw:0
+  });
+  syncEquippedOnMe();
   lastSent='';
   chatDock.hidden=false;
   profiles.enable();
@@ -383,11 +392,127 @@ function standUpIfSeated(){
   }
 }
 
+const SPECIAL_SLOTS = {5:'ak47', 6:'lighter', 7:'lambo', 8:'tank'};
+const SPECIAL_META = {
+  ak47:    {icon:'🔫', name:'AK-47 3D',       kind:'held'},
+  lighter: {icon:'🔥', name:'Bật lửa Zippo',  kind:'held'},
+  lambo:   {icon:'🏎️', name:'Lamborghini',    kind:'vehicle'},
+  tank:    {icon:'🛡️', name:'Xe tăng 3D',     kind:'vehicle'}
+};
+const LAMBO_COLOR_NAMES = {yellow:'Vàng', red:'Đỏ', green:'Xanh lá', black:'Đen', white:'Trắng'};
+
+function syncEquippedOnMe(){
+  ridingBike = activeVehicle === 'bike';
+  if(me){
+    me.vehicle = activeVehicle;
+    me.bike = ridingBike;
+    me.held = activeHeld;
+    me.lamboColor = lamboColor;
+    if(activeVehicle !== 'tank') me.turretYaw = 0;
+    if(!ridingBike){ me.wheelie = 0; wheelieUntil = 0; }
+  }
+  const jumpBtn = get('touch-jump');
+  if(jumpBtn){
+    jumpBtn.textContent = ridingBike ? 'Bốc đầu' : activeVehicle === 'tank' ? 'Pháo hoa' : activeVehicle === 'lambo' ? 'Nẹt pô' : 'Nhảy';
+  }
+}
+
 function setBike(enabled){
-  ridingBike=enabled;me.bike=enabled;me.wheelie=0;wheelieUntil=0;
-  get('touch-jump').textContent=enabled?'Bốc đầu':'Nhảy';
+  activeVehicle = enabled ? 'bike' : (activeVehicle === 'bike' ? null : activeVehicle);
+  syncEquippedOnMe();
   updateTray();
 }
+
+function selectSpecialSlot(key){
+  const entry = Object.entries(SPECIAL_SLOTS).find(([, v]) => v === key);
+  if(!entry) return;
+  const idx = Number(entry[0]);
+  const huntBlocking = idx === 5 && hunt?.phase === 'search' && hunt.items[2]?.mine;
+  if(!huntBlocking) selected = idx;
+}
+
+function equipItem(item){
+  if(!me || !scene) return {ok:false, message:'Nhân vật chưa sẵn sàng.'};
+  const key = String(item || '').toLowerCase();
+  const meta = SPECIAL_META[key];
+  if(!meta) return {ok:false, message:`Vật phẩm không hợp lệ: ${item}`};
+  if(!me.wallet?.gear?.[key]){
+    return {ok:false, message:`Bạn chưa sở hữu ${meta.name} (dùng /give ${key} hoặc /give all).`};
+  }
+  if(meta.kind === 'held'){
+    activeHeld = key;
+    syncEquippedOnMe();
+    selectSpecialSlot(key);
+    scene.triggerAudio(key === 'lighter' ? 'lighter' : 'equip');
+    updateTray();
+    const msg = key === 'lighter' ? 'Đã bật lửa Zippo phát sáng.' : 'Đã trang bị AK-47 3D.';
+    toast(msg);
+    return {ok:true, message:msg};
+  }
+  if(!flyMode && (me.y > 0.6 || findRoomAt(me.x, me.z, me.y))){
+    const msg = 'Hãy ra ngoài sân trường (tầng 1) để lái xe!';
+    toast(msg);
+    return {ok:false, message:msg};
+  }
+  stopEmote();
+  standUpIfSeated();
+  activeVehicle = key;
+  syncEquippedOnMe();
+  selectSpecialSlot(key);
+  scene.triggerAudio(key);
+  updateTray();
+  const msg = key === 'lambo'
+    ? `Đã triệu hồi Lamborghini (${LAMBO_COLOR_NAMES[lamboColor] || lamboColor}).`
+    : 'Đã triệu hồi Xe tăng 3D (bấm Space để bắn pháo hoa mừng).';
+  toast(msg);
+  return {ok:true, message:msg};
+}
+
+function unequipHeld(){
+  if(!activeHeld) return {ok:true, message:'Không có vật phẩm cầm tay nào đang trang bị.'};
+  const prev = SPECIAL_META[activeHeld]?.name || activeHeld;
+  activeHeld = null;
+  syncEquippedOnMe();
+  scene?.triggerAudio('equip');
+  updateTray();
+  const msg = `Đã cất ${prev}.`;
+  toast(msg);
+  return {ok:true, message:msg};
+}
+
+function unequipVehicle(){
+  if(!activeVehicle) return {ok:true, message:'Không có xe nào đang lái.'};
+  const prev = activeVehicle === 'bike' ? 'xe đạp' : (SPECIAL_META[activeVehicle]?.name || activeVehicle);
+  activeVehicle = null;
+  syncEquippedOnMe();
+  scene?.triggerAudio('equip');
+  updateTray();
+  const msg = `Đã cất ${prev}.`;
+  toast(msg);
+  return {ok:true, message:msg};
+}
+
+function unequipAll(){
+  const hadAny = Boolean(activeHeld || activeVehicle);
+  activeHeld = null;
+  activeVehicle = null;
+  syncEquippedOnMe();
+  if(hadAny) scene?.triggerAudio('equip');
+  updateTray();
+  const msg = hadAny ? 'Đã cất toàn bộ vật phẩm cầm tay và xe.' : 'Không có trang bị nào đang bật.';
+  if(hadAny) toast(msg);
+  return {ok:true, message:msg};
+}
+
+function setLamboColor(color){
+  const c = String(color || '').toLowerCase();
+  if(LAMBO_COLOR_NAMES[c]){
+    lamboColor = c;
+    if(me) me.lamboColor = lamboColor;
+    updateTray();
+  }
+}
+
 function jump(){
   if(!me||!scene)return;
   if(ridingBike){
@@ -395,6 +520,15 @@ function jump(){
     if(wheelieUntil>now)return;
     if(me.speed<1.55){toast('Đạp xe lấy đà rồi bấm bốc đầu nhé.');return;}
     wheelieUntil=now+wheelieDuration*1000;
+    return;
+  }
+  if(activeVehicle === 'tank'){
+    scene.triggerTankPuff(me.id);
+    scene.triggerAudio('puff');
+    return;
+  }
+  if(activeVehicle === 'lambo'){
+    scene.triggerAudio('lambo');
     return;
   }
   stopEmote();
@@ -535,13 +669,31 @@ function huntHud(){
 
 function updateTray(){
   if(!me?.wallet) return;
-  get('tray-text').textContent = 'Ví · ' + me.wallet.balance.toLocaleString('vi-VN') + ' đ' + (ridingBike ? ' · Đang đi xe đạp' : '');
+  const statusParts = ['Ví · ' + me.wallet.balance.toLocaleString('vi-VN') + ' đ'];
+  if(activeVehicle === 'lambo') statusParts.push('Đang lái Lamborghini');
+  else if(activeVehicle === 'tank') statusParts.push('Đang lái Xe tăng');
+  else if(ridingBike) statusParts.push('Đang đi xe đạp');
+  if(activeHeld && SPECIAL_META[activeHeld]) statusParts.push('Cầm ' + SPECIAL_META[activeHeld].name);
+  get('tray-text').textContent = statusParts.join(' · ');
+
   const bar = get('inventory'); bar.replaceChildren();
+  const gear = me.wallet.gear || {};
   for(let i = 0; i < 9; i++){
     const b = document.createElement('button'), qty = me.wallet[items[i]] ?? 0;
     b.className = 'item-slot'; b.setAttribute('aria-pressed', String(i === selected));
     const carried=hunt?.phase==='search'&&hunt.items[i-3]?.mine?hunt.items[i-3]:null;
-    b.title = carried ? huntItems[carried.kind].name : qty ? stalls[i].name + ' ×' + qty : 'Ô trống ' + (i + 1);
+    const spKey = !carried ? SPECIAL_SLOTS[i] : null;
+    const spOwned = Boolean(spKey && gear[spKey]);
+    const spMeta = spOwned ? SPECIAL_META[spKey] : null;
+    const spEquipped = Boolean(spOwned && (activeHeld === spKey || activeVehicle === spKey));
+
+    b.title = carried
+      ? huntItems[carried.kind].name
+      : spMeta
+        ? spMeta.name + (spEquipped ? ' (Đang dùng)' : ' (Nhấn Dùng để trang bị)')
+        : qty
+          ? stalls[i].name + ' ×' + qty
+          : 'Ô trống ' + (i + 1);
     b.setAttribute('aria-label', b.title);
     const key = document.createElement('small'); key.textContent = i + 1; b.append(key);
     if(qty){
@@ -552,13 +704,42 @@ function updateTray(){
     if(carried){
       const img=document.createElement('img');img.src=huntItems[carried.kind].asset;img.alt='';b.append(img);
       b.classList.add('hunt-occupied');
+    } else if(spMeta){
+      const icon = document.createElement('span'); icon.textContent = spMeta.icon;
+      b.append(icon);
+      if(spEquipped){
+        b.dataset.equipped = 'true';
+        b.style.background = '#2c6b58';
+        b.style.borderColor = '#8ee6bd #1c4438 #1c4438 #8ee6bd';
+        const badge = document.createElement('b'); badge.textContent = '✓';
+        b.append(badge);
+      }
     }
     b.onclick = ()=>{ selected = i; updateTray(); };
     bar.append(b);
   }
-  get('eat').disabled = !me.wallet[items[selected]];
+
+  const eatBtn = get('eat');
+  const selCarried = hunt?.phase === 'search' && hunt.items[selected - 3]?.mine;
+  const selSpecial = !selCarried ? SPECIAL_SLOTS[selected] : null;
+  if(selSpecial && gear[selSpecial]){
+    const isEq = activeHeld === selSpecial || activeVehicle === selSpecial;
+    eatBtn.textContent = isEq ? 'Cất' : 'Dùng';
+    eatBtn.disabled = false;
+  } else {
+    eatBtn.textContent = 'Ăn';
+    eatBtn.disabled = selected > 2 || !me.wallet[items[selected]];
+  }
 }
-get('eat').onclick = ()=>trade('eat', selected);
+get('eat').onclick = ()=>{
+  if(selected <= 2){ void trade('eat', selected); return; }
+  const selCarried = hunt?.phase === 'search' && hunt.items[selected - 3]?.mine;
+  const spKey = !selCarried ? SPECIAL_SLOTS[selected] : null;
+  if(!spKey || !me?.wallet?.gear?.[spKey]) return;
+  if(activeHeld === spKey) unequipHeld();
+  else if(activeVehicle === spKey) unequipVehicle();
+  else equipItem(spKey);
+};
 document.addEventListener('keydown', e=>{
   if(me && !document.querySelector('dialog[open]') && !e.target.closest?.('input,textarea,select,dialog') && /^[1-9]$/.test(e.key)){
     selected = Number(e.key) - 1; updateTray();
@@ -622,7 +803,7 @@ async function runWorldAction(act){
 function sitOnBench(seat){
   if(!me || !seat || me.seated || !canReachSeat(me,seat)) return;
   stopEmote();
-  if(ridingBike)setBike(false);
+  if(activeVehicle){ activeVehicle = null; syncEquippedOnMe(); updateTray(); }
   seatReturn = {x:me.x, y:me.y, z:me.z};
   me.x = seat.x; me.y = seat.y; me.z = seat.z; me.vx = me.vy = me.vz = me.speed = 0; me.seated = 1; target = [];
   me.seatKind = seat.kind;
@@ -652,7 +833,7 @@ function chooseEmote(name){
   closeEmotes(true);
   if(!me || !scene)return;
   if(!name){stopEmote();return;}
-  if(ridingBike || (!me.seated && Math.abs(me.y-getGroundY(me.x,me.z,me.y))>0.1)){
+  if(activeVehicle || (!me.seated && Math.abs(me.y-getGroundY(me.x,me.z,me.y))>0.1)){
     toast('Đứng trên mặt đất để dùng emote.');return;
   }
   standUpIfSeated();
@@ -662,9 +843,10 @@ function chooseEmote(name){
   syncEmote(name);
 }
 function closeEmotes(restoreFocus=false){
+  const wasOpen=!emoteMenu.hidden;
   emoteMenu.hidden=true;
   emoteToggle.setAttribute('aria-expanded','false');
-  if(restoreFocus)emoteToggle.focus({preventScroll:true});
+  if(restoreFocus && wasOpen)emoteToggle.focus({preventScroll:true});
 }
 emoteToggle.onclick=()=>{
   if(!emoteMenu.hidden){closeEmotes(true);return;}
@@ -717,7 +899,7 @@ function drawHuntLobby(){
   }
 }
 function huntAction(){
-  if(!hunt||me.seated||me.bike)return null;
+  if(!hunt||me.seated||activeVehicle)return null;
   const inClass=findRoomAt(me.x,me.z,me.y)?.id===huntRoomId;
   const perform=(action,extra={})=>playGame('hunt',action,{round:hunt.round,...extra});
   if(hunt.phase==='lobby'&&inClass)return {area:'12A2',label:'Lập đội săn sổ',run:()=>{
@@ -850,11 +1032,17 @@ document.addEventListener('keydown', e=>{
   if(e.target.closest?.('button,summary') && e.code==='Space')return;
   if(e.code==='KeyG' && !e.repeat){e.preventDefault();get('open-emotes').click();return;}
   if(e.key === 'Shift') keys.add(e.code);
-  if(e.code === 'Space'){ e.preventDefault(); if(!e.repeat) jump(); return; }
+  if(e.code === 'Space'){
+    e.preventDefault();
+    if(flyMode){ keys.add('Space'); return; }
+    if(!e.repeat) jump();
+    return;
+  }
   if(e.code === 'F5' && !e.ctrlKey && !e.metaKey && !e.shiftKey){
     e.preventDefault(); if(!e.repeat) get('eye').click(); return;
   }
   if(e.code === 'KeyE' && !e.repeat){
+    if(isChordActive()) return;
     e.preventDefault();
     if(me.seated)standUpIfSeated();
     else nearby()?.run();
@@ -911,22 +1099,61 @@ get('sit').onclick = ()=>{
 function motion(dt){
   if(me.seated){ me.speed = 0; return; }
   const indoors=Boolean(findRoomAt(me.x,me.z,me.y));
-  // Tự dựng xe đạp nếu vào tòa nhà hoặc lên tầng
-  if(ridingBike && (me.y > 0.6 || indoors)){
-    setBike(false);
-    toast('Đã dựng xe ngoài sân trước khi vào lớp học.');
-  }
-
   const dx = Number(keys.has('KeyD')||keys.has('ArrowRight')) - Number(keys.has('KeyA')||keys.has('ArrowLeft'));
   const dz = Number(keys.has('KeyS')||keys.has('ArrowDown'))  - Number(keys.has('KeyW')||keys.has('ArrowUp'));
+
+  if(flyMode){
+    const dy = Number(keys.has('Space')) - Number(keys.has('ShiftLeft') || keys.has('ShiftRight'));
+    if(dx || dz || dy){ stopEmote(); target = []; }
+    let wishX = 0, wishZ = 0;
+    if(dx || dz){
+      const a = scene?.heading() ?? 0, c = Math.cos(a), s = Math.sin(a), n = Math.hypot(dx, dz);
+      wishX = (dx*c + dz*s) / n;
+      wishZ = (-dx*s + dz*c) / n;
+    }
+    const flyHoriz = 11.5 * speedScale;
+    const flyVert = 8.5 * speedScale;
+    const blend = Math.min(1, 14 * dt);
+    me.vx += (wishX * flyHoriz - me.vx) * blend;
+    me.vz += (wishZ * flyHoriz - me.vz) * blend;
+    me.vy += (dy * flyVert - me.vy) * blend;
+    if(!wishX && !wishZ && Math.hypot(me.vx, me.vz) < 0.08){ me.vx = 0; me.vz = 0; }
+    if(!dy && Math.abs(me.vy) < 0.08) me.vy = 0;
+    me.x = Math.max(-240, Math.min(240, me.x + me.vx * dt));
+    me.z = Math.max(-240, Math.min(240, me.z + me.vz * dt));
+    me.y = Math.max(0, Math.min(48, me.y + me.vy * dt));
+    me.speed = Math.hypot(me.vx, me.vz);
+    if(me.speed > 0.2) me.facing = Math.atan2(me.vx, me.vz);
+    return;
+  }
+
+  // Tự cất xe nếu vào tòa nhà hoặc lên tầng
+  if(activeVehicle && (me.y > 0.6 || indoors)){
+    const prevVehicle = activeVehicle;
+    activeVehicle = null;
+    syncEquippedOnMe();
+    updateTray();
+    toast(prevVehicle === 'bike'
+      ? 'Đã dựng xe ngoài sân trước khi vào lớp học.'
+      : 'Đã cất xe gọn ngoài sân trước khi vào khu nhà.');
+  }
+
   const sprint = keys.has('ShiftLeft') || keys.has('ShiftRight');
-  const traction=groundTraction(me.x,me.z,scene?.getWeather()==='rain',ridingBike,indoors,me.y);
+  const inVehicle = Boolean(activeVehicle);
+  const traction=groundTraction(me.x,me.z,scene?.getWeather()==='rain',inVehicle,indoors,me.y);
   if(ridingBike){
     if(me.speed<=.70)wheelieUntil=0;
     me.wheelie=wheelieLift((wheelieUntil-performance.now())/1000);
   }
   const raised=me.wheelie||0;
-  const maxSpd=(ridingBike?(sprint?12.2:9.4):(sprint?8.2:5.0))*(.75+.25*traction)*(1-raised*.13);
+  const baseSpd = activeVehicle === 'lambo'
+    ? (sprint ? 22.5 : 16.0)
+    : activeVehicle === 'tank'
+      ? (sprint ? 11.5 : 8.5)
+      : ridingBike
+        ? (sprint ? 12.2 : 9.4)
+        : (sprint ? 8.2 : 5.0);
+  const maxSpd = baseSpd * (.75 + .25 * traction) * (1 - raised * .13) * speedScale;
 
   let wishX = 0, wishZ = 0, waypoint = null;
   if(dx || dz){
@@ -947,7 +1174,12 @@ function motion(dt){
   // Gia tốc & ma sát tự nhiên (trên không điều khiển chậm hơn một chút cho giống vật lý thật)
   const groundNow = getGroundY(me.x, me.z, me.y);
   const grounded = me.y <= groundNow + 0.08 && me.vy <= 0.1;
-  const accel=waypoint?30:grounded?(ridingBike?(wishX||wishZ?14-raised*5:5.5):(wishX||wishZ?28:20))*traction:9;
+  const vehicleAccel = activeVehicle === 'lambo'
+    ? (wishX || wishZ ? 18 : 8.5)
+    : activeVehicle === 'tank'
+      ? (wishX || wishZ ? 12 : 14)
+      : (wishX || wishZ ? 14 - raised * 5 : 5.5);
+  const accel=waypoint?30:grounded?(inVehicle?vehicleAccel:(wishX||wishZ?28:20))*traction:9;
   const tvx = wishX * maxSpd, tvz = wishZ * maxSpd;
   const blend = Math.min(1, accel * dt);
   me.vx += (tvx - me.vx) * blend;
@@ -977,6 +1209,19 @@ function motion(dt){
 
   me.speed = Math.hypot(me.vx, me.vz);
   if(me.speed > 0.2) me.facing = Math.atan2(me.vx, me.vz);
+  if(activeVehicle === 'tank'){
+    const heading = scene?.heading() ?? 0;
+    const camWorldYaw = Math.atan2(-Math.sin(heading), -Math.cos(heading));
+    let desiredTurret = camWorldYaw - (me.facing ?? 0);
+    while(desiredTurret > Math.PI) desiredTurret -= Math.PI * 2;
+    while(desiredTurret < -Math.PI) desiredTurret += Math.PI * 2;
+    let diff = desiredTurret - (me.turretYaw ?? 0);
+    while(diff > Math.PI) diff -= Math.PI * 2;
+    while(diff < -Math.PI) diff += Math.PI * 2;
+    me.turretYaw = (me.turretYaw ?? 0) + diff * Math.min(1, dt * 8);
+    while(me.turretYaw > Math.PI) me.turretYaw -= Math.PI * 2;
+    while(me.turretYaw < -Math.PI) me.turretYaw += Math.PI * 2;
+  }
 }
 
 function updateSportHud(state){
@@ -1012,7 +1257,7 @@ function frame(time){
     updateSportHud(modal?null:scene?.getSportStatus(me)??huntHud());
 
     const areaText = action?.area ?? zone.label;
-    const hint=action?'Bấm E để: '+action.label:ridingBike?'WASD đạp xe · Shift tăng tốc · Space bốc đầu':'WASD đi · Shift chạy · Space nhảy · E tương tác · G emote';
+    const hint=action?'Bấm E để: '+action.label:flyMode?'ĐANG BAY (NOCLIP) · WASD bay · Space lên · Shift xuống · /fly tắt':activeVehicle==='lambo'?'WASD lái Lamborghini · Shift turbo · Space nẹt pô':activeVehicle==='tank'?'WASD lái Xe tăng · Shift tăng tốc · Space bắn pháo hoa':ridingBike?'WASD đạp xe · Shift tăng tốc · Space bốc đầu':'WASD đi · Shift chạy · Space nhảy · E tương tác · G emote';
     if(hint !== shownHint || areaText !== shownArea){
       shownHint = hint; shownArea = areaText;
       get('area').textContent = areaText;
@@ -1025,11 +1270,15 @@ function frame(time){
     const mapTag = `f${zone.floor}_${zone.id.replace(/^f\d_/, '')}`;
     const y=Math.round(me.y*100)/100;
     const wheelie=Math.round((me.wheelie??0)*20)/20;
-    const point=[x,y,z,mapTag,me.seated,ridingBike,wheelie].join(',');
+    const turretYaw=activeVehicle==='tank'?Math.round((me.turretYaw??0)*100)/100:0;
+    const point=[x,y,z,mapTag,me.seated,activeVehicle||'',activeHeld||'',lamboColor,turretYaw,wheelie].join(',');
     if(scene && point !== lastSent && !moveBusy && time - lastMove >= (liveReady?45:90)){
       lastMove = time; moveBusy = true;
       motionActiveUntil=time+1250;
-      api('move', {x,y,z,map:mapTag,seated:!!me.seated,bike:ridingBike,wheelie},AbortSignal.timeout?.(4500))
+      api('move', {
+        x,y,z,map:mapTag,seated:!!me.seated,
+        bike:ridingBike,vehicle:activeVehicle,held:activeHeld,lamboColor,turretYaw,wheelie
+      },AbortSignal.timeout?.(4500))
         .then(()=>{ lastSent = point; })
         .catch(endSessionOnError)
         .finally(()=>{ moveBusy = false; });
@@ -1145,3 +1394,140 @@ async function initScene(){
     for(const id of ['rotate','shader','quality','time-mode','weather-mode','audio-toggle','splat-mode'])get(id)&&(get(id).disabled=true);
   }finally{delete root.dataset.loading;}
 }
+
+const commandConsole = setupCommandConsole({
+  isReady: () => Boolean(me),
+  api,
+  campusSpots,
+  classrooms,
+  teleport({ x, y, z, label, spot, room }){
+    if(!me) return 'Bạn cần vào trường trước khi dịch chuyển.';
+    document.querySelector('.destinations').open = false;
+    target = [];
+    stopEmote();
+    if(seatReturn || me.seated){
+      seatReturn = null;
+      me.seated = 0;
+      me.seatKind = null;
+      get('sit').textContent = 'Ngồi ghế';
+    }
+    const resolvedY = y !== undefined ? y : getGroundY(x, z, me.y ?? 0);
+    me.x = x;
+    me.z = z;
+    me.y = resolvedY;
+    me.vx = 0; me.vy = 0; me.vz = 0; me.speed = 0;
+    if(activeVehicle && !flyMode && (me.y > 0.6 || findRoomAt(me.x, me.z, me.y))){
+      activeVehicle = null;
+      syncEquippedOnMe();
+      updateTray();
+    }
+    const floor = floorOfY(me.y);
+    const zone = zoneAt(me.x, me.z, me.y);
+    const destName = label || room?.name || campusSpots[spot]?.name || zone.label;
+    toast(`Đã dịch chuyển tới ${destName}`);
+    return `Đã dịch chuyển tới ${destName} (${x.toFixed(1)}, ${me.y.toFixed(2)}, ${z.toFixed(1)}, tầng ${floor + 1}).`;
+  },
+  setSpeedScale(n){
+    speedScale = n;
+    toast(`Tốc độ di chuyển: ×${n}`);
+    return `Đã đặt hệ số tốc độ: ×${n}.`;
+  },
+  getSpeedScale: () => speedScale,
+  setFlyMode(enabled){
+    flyMode = Boolean(enabled);
+    if(flyMode){
+      standUpIfSeated();
+      target = [];
+      stopEmote();
+      toast('Đã BẬT chế độ bay (noclip): WASD bay · Space lên · Shift xuống');
+    } else {
+      if(me) me.vy = 0;
+      toast('Đã TẮT chế độ bay.');
+    }
+    return flyMode;
+  },
+  getFlyMode: () => flyMode,
+  setTimeMode(mode){
+    if(!scene) return 'Cảnh 3D chưa sẵn sàng.';
+    scene.setTimeMode(mode);
+    get('time-mode').textContent = timeLabels[mode] ?? mode;
+    toast(mode === 'realtime' ? 'Đã đồng bộ lại theo thời gian thực ngoài đời!' : 'Đang xem thử ánh sáng: ' + (timeLabels[mode] ?? mode));
+    return `Đã chuyển thời gian sang ${timeLabels[mode] ?? mode}.`;
+  },
+  setWeather(mode){
+    if(!scene) return 'Cảnh 3D chưa sẵn sàng.';
+    scene.setWeather(mode);
+    get('weather-mode').textContent = weatherLabels[mode] ?? mode;
+    toast('Đã đổi sang ' + (weatherLabels[mode] ?? mode));
+    return `Đã chuyển thời tiết sang ${weatherLabels[mode] ?? mode}.`;
+  },
+  setCameraMode(mode){
+    if(!scene) return 'Cảnh 3D chưa sẵn sàng.';
+    first = mode === 'first';
+    scene.firstPerson(first);
+    get('eye').textContent = first ? 'Nhìn từ trên' : 'Góc nhìn thứ nhất';
+    return first ? 'Đã chuyển sang góc nhìn thứ nhất.' : 'Đã chuyển sang góc nhìn từ trên.';
+  },
+  setSplatMode(mode){
+    if(!scene) return 'Cảnh 3D chưa sẵn sàng.';
+    scene.setSplatMode(mode);
+    syncSplatBtn();
+    return `Đã chuyển 3DGS sang ${splatLabels[mode] ?? mode}.`;
+  },
+  setQuality(q){
+    if(!scene) return 'Cảnh 3D chưa sẵn sàng.';
+    scene.setQuality(q);
+    syncQualityBtn();
+    return `Đã chuyển đồ họa sang ${qualityLabels[q] ?? q}.`;
+  },
+  async setAvatarStyle(style){
+    if(!scene) return { ok: false, message: 'Cảnh 3D chưa sẵn sàng.' };
+    const res = await scene.setAvatarStyle(style);
+    if(res?.message) toast(res.message);
+    return res;
+  },
+  runEmote(name){
+    if(!me || !scene) return 'Nhân vật chưa sẵn sàng.';
+    if(name === 'stop'){ chooseEmote(null); return 'Đã dừng biểu cảm.'; }
+    if(activeVehicle || (!me.seated && Math.abs(me.y - getGroundY(me.x, me.z, me.y)) > 0.1)){
+      return 'Đứng trên mặt đất để dùng emote.';
+    }
+    chooseEmote(name);
+    return `Đang chạy biểu cảm: ${name}.`;
+  },
+  setBike(enabled){
+    if(!me) return false;
+    const next = Boolean(enabled);
+    if(next){
+      stopEmote();
+      standUpIfSeated();
+    }
+    setBike(next);
+    toast(ridingBike ? 'Đã lấy xe đạp.' : 'Đã cất xe đạp.');
+    return ridingBike;
+  },
+  getBike: () => ridingBike,
+  equipItem,
+  unequipHeld,
+  unequipVehicle,
+  unequipAll,
+  setLamboColor,
+  getEquipped: () => ({ vehicle: activeVehicle, held: activeHeld, lamboColor }),
+  getPosition(){
+    const zone = zoneAt(me.x, me.z, me.y);
+    const mapTag = `f${zone.floor}_${zone.id.replace(/^f\d_/, '')}`;
+    return { x: me.x, y: me.y, z: me.z, floor: zone.floor, map: mapTag, zone: zone.label };
+  },
+  setWallet(wallet){
+    if(!me) return;
+    me.wallet = wallet;
+    updateTray();
+  },
+  setNotice(notice){
+    snapshot.notice = notice;
+    drawRoom();
+  },
+  onToggle(open){
+    if(open) keys.clear();
+  }
+});
