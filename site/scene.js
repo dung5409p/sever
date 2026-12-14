@@ -14,6 +14,7 @@ import {
 } from '/campus.js';
 import {createCharacter, updateCharacter, getAvatarKey, updateCharacterAppearance} from '/character.js';
 import {createMixamoCharacterSystem} from '/mixamo-character.js';
+import {createMixamoMotionSystem} from '/mixamo-retarget.js';
 import {createSportsSystem} from '/sports.js';
 import {createAtmosphereSystem} from '/atmosphere.js';
 import {createCampusShader} from '/campus-shader.js';
@@ -26,6 +27,8 @@ import {createSplatLayer} from '/splat-layer.js';
 import {createSpecialItemsFactory} from '/special-items.js';
 import {createFpvViewmodel} from '/fpv-viewmodel.js';
 import {createItemCombat} from '/item-combat.js';
+import {createGIVolume} from '/gi-volume.js';
+import {upgradeFoliageMaterial,createCampusGrass,createCampusDecals} from '/foliage-aaa.js';
 
 export {
   FLOOR_H, stalls, mailSpot, tableSpot, classrooms, benches,
@@ -43,8 +46,8 @@ export function makeScene(T, root, onEvent = () => {}){
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = T.PCFSoftShadowMap;
   renderer.outputColorSpace = T.SRGBColorSpace;
-  renderer.toneMapping = T.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.10;
+  renderer.toneMapping = T.AgXToneMapping;
+  renderer.toneMappingExposure = 1.06;
   const canvas=renderer.domElement;
   canvas.style.visibility='hidden';
   let gpuLost=false,showCanvasAfterDraw=true;
@@ -59,8 +62,17 @@ export function makeScene(T, root, onEvent = () => {}){
   root.append(canvas);
 
   const campusShader=createCampusShader();
+  const giVolume=createGIVolume(T);
+  campusShader.setGIVolume(giVolume);
+  const giCharStrength={value:1.0};
+  const giCharConfig={giVolume,nightUniform:campusShader.getNightUniform(),strengthUniform:giCharStrength};
+  scene.userData.campusGIConfig=giCharConfig;
   const realSky=createRealSky(T,scene);
   const realWater=createRealWater(T,renderer,scene,realSky.lighting);
+  let lastPuddleMirror=null;
+  realWater.setPuddleExclude(capturing=>{
+    campusShader.setPuddleMirror(capturing?null:lastPuddleMirror);
+  });
   const postfx=createPostFX(T,renderer,scene);
   const audio=createCampusAudio();
   const splatLayer=createSplatLayer(T,renderer,scene);
@@ -85,10 +97,11 @@ export function makeScene(T, root, onEvent = () => {}){
       });
     }
   });
-  const mixamoSystem=createMixamoCharacterSystem(T);
-  let avatarStyle='mixamo';
-  void mixamoSystem.init().then(res=>{
-    onEvent({type:'mixamo-status',status:mixamoSystem.getStatus(),result:res});
+  const mixamoSystem=createMixamoCharacterSystem(T,giCharConfig);
+  const mixamoMotion=createMixamoMotionSystem(T);
+  let avatarStyle='classic';
+  void mixamoMotion.init().then(res=>{
+    onEvent({type:'mixamo-status',status:mixamoMotion.getStatus(),result:res});
   });
   let splatWanted=mobile?'off':'hybrid';
   let splatLoadPromise=null;
@@ -221,7 +234,9 @@ export function makeScene(T, root, onEvent = () => {}){
       return rt;
     }catch{ return null; }
   }
-  let quality = mobile ? 'medium' : 'high', resolutionScale = 1;
+  let quality = mobile ? 'medium' : 'ultra', resolutionScale = 1;
+  let campusGrass = null, campusDecals = null;
+  let lastSplatOnly = false;
   function updateEnvironmentPhase(phase){
     if(quality === 'low'){ scene.environment = null; return; }
     if(phase === envPhase && envRT) return;
@@ -236,28 +251,31 @@ export function makeScene(T, root, onEvent = () => {}){
   let bufferWidth=0,bufferHeight=0,bufferRatio=0;
   let lastShadow=-Infinity,shadowKey='';
   const shadowFocus=new T.Vector3(Infinity,0,0);
+  const _sunOffset=new T.Vector3(), _sunDir=new T.Vector3(), _lightRight=new T.Vector3(), _lightUp=new T.Vector3(), _shadowFocusPos=new T.Vector3();
   function pixelRatioFor(w,h){
-    const ceiling=quality==='high'?(mobile?1.65:1.5):quality==='medium'?(mobile?1.36:1):.85;
-    const pixels=mobile?(quality==='high'?840000:quality==='medium'?560000:195000)
-      :(quality==='high'?1600000:quality==='medium'?720000:430000);
+    const ceiling=quality==='ultra'?(mobile?1.75:1.5):quality==='high'?(mobile?1.65:1.5):quality==='medium'?(mobile?1.36:1):.85;
+    const pixels=mobile?(quality==='ultra'?1100000:quality==='high'?840000:quality==='medium'?560000:195000)
+      :(quality==='ultra'?4500000:quality==='high'?1600000:quality==='medium'?720000:430000);
     const limit=Math.sqrt(pixels/Math.max(1,w*h));
     return Math.max(.45,Math.min(devicePixelRatio,ceiling,limit)*resolutionScale);
   }
   function setQuality(q){
     quality=q;
     resolutionScale=1;
-    const shadowSide=q==='high'?(mobile?1024:2048):768;
+    const shadowSide=q==='ultra'?(mobile?1024:4096):q==='high'?(mobile?1024:2048):768;
     renderer.shadowMap.enabled=q!=='low';
-    renderer.shadowMap.autoUpdate=q==='high'&&!mobile;
+    renderer.shadowMap.autoUpdate=(q==='ultra'||q==='high')&&!mobile;
     if(sun.shadow.mapSize.x!==shadowSide){
       sun.shadow.mapSize.set(shadowSide,shadowSide);
       sun.shadow.map?.dispose();sun.shadow.map=null;
     }
-    const radius=q!=='high'?32:52;
+    const radius=(q==='ultra'||q==='high')?52:32;
     Object.assign(sun.shadow.camera,{left:-radius,right:radius,top:radius,bottom:-radius});
     sun.shadow.camera.updateProjectionMatrix();
     lastShadow=-Infinity;shadowKey='';
     scene.environment=q==='low'?null:(envRT?.texture??null);
+    if(campusGrass)campusGrass.setVisible(q!=='low'&&!lastSplatOnly);
+    if(campusDecals)campusDecals.setVisible(q!=='low'&&!lastSplatOnly);
     if(splatLayer.getStatus().loaded){
       splatLayer.setMode(q==='low'?'off':splatWanted);
     }else if(!mobile && q!=='low' && splatWanted!=='off'){
@@ -615,6 +633,25 @@ transformed.x += sway * (uv.y);
 transformed.z += sway * 0.55 * (uv.y);`
     );
   };
+  const foliageSunDir = { value: new T.Vector3(0.45, 0.72, 0.52).normalize() };
+  const foliageSunColor = { value: new T.Color(0xfff1d0) };
+  const foliageNight = campusShader.getNightUniform();
+  upgradeFoliageMaterial(T, leafCardMat, {
+    windTime: foliageWindTime,
+    sunDir: foliageSunDir,
+    sunColor: foliageSunColor,
+    nightFactor: foliageNight,
+    isLeafCard: true
+  });
+  for(const fMat of [foliageDarkMat, foliageMidMat, foliageLightMat]){
+    upgradeFoliageMaterial(T, fMat, {
+      windTime: foliageWindTime,
+      sunDir: foliageSunDir,
+      sunColor: foliageSunColor,
+      nightFactor: foliageNight,
+      isLeafCard: false
+    });
+  }
 
   // =========================================================================
   // 3. HỆ THỐNG NHÓM TẦNG & CẮT MÁI THÔNG MINH (CUTAWAY) CHO 4 TÒA NHÀ
@@ -2255,7 +2292,6 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
   }
   staticCampusNodes.forEach(collectSolidMeshes);
   collectSolidMeshes(liveBoardMesh);
-  let lastSplatOnly = false;
   let worldVersion = 0;
   let lastCutawayKey = '';
   let lastClockDateAt = -1;
@@ -2273,6 +2309,25 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
     fountainWaterMat,
     gateLedMat
   });
+  campusGrass = createCampusGrass(T, scene, {
+    windTime: foliageWindTime,
+    sunDir: foliageSunDir,
+    sunColor: foliageSunColor,
+    nightFactor: foliageNight,
+    yardTrees,
+    backTrees
+  });
+  if(campusGrass?.mesh){
+    campusGrass.mesh.matrixAutoUpdate = false;
+    campusGrass.mesh.updateMatrix();
+    campusGrass.setVisible(quality !== 'low');
+  }
+  campusDecals = createCampusDecals(T, scene, { yardTrees, backTrees });
+  if(campusDecals?.mesh){
+    campusDecals.mesh.matrixAutoUpdate = false;
+    campusDecals.mesh.updateMatrix();
+    campusDecals.setVisible(quality !== 'low');
+  }
 
   // =========================================================================
   // 8. NHÂN VẬT, CAMERA & ĐIỀU KHIỂN CHUỘT/CẢM ỨNG
@@ -2686,7 +2741,7 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
     },
     heading(){ return angle; },
     getQuality(){ return quality; },
-    frameRate(){return quality==='high'?60:30;},
+    frameRate(){return (quality==='ultra'||quality==='high')?60:30;},
     adaptResolution(delta){
       const next=Math.max(.68,Math.min(1,resolutionScale+delta));
       if(next!==resolutionScale){resolutionScale=next;viewportDirty=true;}
@@ -2724,7 +2779,7 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
     getWeather(){ return atmosphere.getWeather(); },
     setWeather(w){ atmosphere.setWeather(w); },
     getAvatarStyle(){ return (avatarStyle === 'mixamo' && mixamoSystem.isAvailable()) ? 'mixamo' : 'classic'; },
-    getMixamoStatus(){ return mixamoSystem.getStatus(); },
+    getMixamoStatus(){ return avatarStyle === 'mixamo' ? mixamoSystem.getStatus() : mixamoMotion.getStatus(); },
     async setAvatarStyle(style){
       if(style !== 'mixamo' && style !== 'classic'){
         return {ok:false, style:this.getAvatarStyle(), message:`Kiểu nhân vật không hợp lệ: ${style}`};
@@ -2732,18 +2787,18 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
       if(style === 'classic'){
         avatarStyle = 'classic';
         for(const actor of people.values()){
-          actor.rig.visible = true;
           if(actor.mixamo) actor.mixamo.group.visible = false;
         }
-        return {ok:true, style:'classic', message:'Đã chuyển sang nhân vật 3D thủ công (Classic).'};
+        return {ok:true, style:'classic', message:'Đã chuyển sang nhân vật học sinh Classic (với chuyển động Mixamo).'};
       }
       avatarStyle = 'mixamo';
       await mixamoSystem.init();
       if(!mixamoSystem.isAvailable()){
+        avatarStyle = 'classic';
         return {
           ok:false,
           style:'classic',
-          message:'Chưa có file .fbx Mixamo trong /assets/mixamo/ — đang dùng nhân vật 3D thủ công (Classic).'
+          message:'Chưa có file .fbx Mixamo trong /assets/mixamo/ — đang dùng nhân vật học sinh Classic.'
         };
       }
       for(const actor of people.values()){
@@ -2807,8 +2862,9 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
       }
 
       const realism=shaderEnabled && quality!=='low';
-      const lite=quality!=='high';
-      renderer.toneMappingExposure=realism?1.04:1.10;
+      const lite=quality!=='ultra' && quality!=='high';
+      renderer.toneMappingExposure=1.06;
+      giCharStrength.value=realism?((quality==='ultra'||quality==='high')?1.0:0.72):0.0;
       updateSpray(realism,t,renderer.getPixelRatio());
       // Animation môi trường
       for(const d of fountainDrops){
@@ -2878,6 +2934,9 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
         lastSplatOnly = splatOnly;
         for(let i = 0; i < staticCampusNodes.length; i++) staticCampusNodes[i].visible = !splatOnly;
       }
+      const showFoliageDetails = quality !== 'low' && !splatOnly;
+      campusGrass?.setVisible(showFoliageDetails);
+      campusDecals?.setVisible(showFoliageDetails);
 
       // Cập nhật bảng phấn sống cho phòng học bạn đang đứng
       if(self){
@@ -2895,9 +2954,56 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
       }
       // Cập nhật thời gian thực, thời tiết, mặt trời/mặt trăng, sao, mưa & toàn bộ đèn trường ban đêm!
       const skyFrame=atmosphere.update(camX,camY,camZ,self,dt,t,realism);
-      updateEnvironmentPhase(skyFrame.envPhase);
+      foliageSunDir.value.copy(skyFrame.sunDirection);
+      foliageSunColor.value.copy(skyFrame.sunColor);
       realSky.update(realism,quality,skyFrame,t,lite);
-      campusShader.update(realism,quality,atmosphere.getWeather(),dt,lite,t);
+      if(quality==='low'){
+        scene.environment=null;
+      } else if(realism && (quality==='ultra'||quality==='high')){
+        const hdrEnv=realSky.getEnvTexture(renderer);
+        if(hdrEnv){
+          scene.environment=hdrEnv;
+          scene.environmentIntensity=0.62*(1-0.55*skyFrame.night);
+        } else {
+          updateEnvironmentPhase(skyFrame.envPhase);
+        }
+      } else {
+        updateEnvironmentPhase(skyFrame.envPhase);
+      }
+      campusShader.update(realism,quality,atmosphere.getWeather(),dt,lite,t,skyFrame.night);
+
+      if(renderer.shadowMap.enabled){
+        _sunOffset.subVectors(sun.position, sun.target.position);
+        if(_sunOffset.lengthSq() > 1e-4){
+          const shadowSide = sun.shadow.mapSize.x || 2048;
+          const radius = (first && self)
+            ? 24
+            : Math.max(22, Math.min(54, 24 * zoom + 8));
+          if(Math.abs(sun.shadow.camera.right - radius) > 0.25){
+            Object.assign(sun.shadow.camera, { left: -radius, right: radius, top: radius, bottom: -radius });
+            sun.shadow.camera.updateProjectionMatrix();
+          }
+          const fx = (first && self) ? (self.x - Math.sin(angle) * 8) : camX;
+          const fy = (first && self) ? (self.y ?? 0) : camY;
+          const fz = (first && self) ? (self.z - Math.cos(angle) * 8) : camZ;
+          const texel = (2 * radius) / shadowSide;
+          _sunDir.copy(_sunOffset).normalize();
+          _lightRight.crossVectors(sun.shadow.camera.up, _sunDir);
+          if(_lightRight.lengthSq() < 1e-6) _lightRight.set(1, 0, 0);
+          else _lightRight.normalize();
+          _lightUp.crossVectors(_sunDir, _lightRight).normalize();
+          _shadowFocusPos.set(fx, fy, fz);
+          const uCoord = Math.round(_shadowFocusPos.dot(_lightRight) / texel) * texel;
+          const vCoord = Math.round(_shadowFocusPos.dot(_lightUp) / texel) * texel;
+          const wCoord = _shadowFocusPos.dot(_sunDir);
+          sun.target.position
+            .copy(_lightRight).multiplyScalar(uCoord)
+            .addScaledVector(_lightUp, vCoord)
+            .addScaledVector(_sunDir, wCoord);
+          sun.target.updateMatrixWorld();
+          sun.position.copy(sun.target.position).add(_sunOffset);
+        }
+      }
 
       itemCombat.update(dt, t, worldMeshes, getGroundY, worldVersion);
       itemCombat.getShakeOffset(shakeVec);
@@ -2926,7 +3032,7 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
         let actor = people.get(p.id);
         if(!actor){
           const spawnPlayer = (effectiveAvatar !== p.avatar) ? { ...p, avatar: effectiveAvatar } : p;
-          actor = createCharacter(T, spawnPlayer, root, scene, mixamoSystem, specialFactory);
+          actor = createCharacter(T, spawnPlayer, root, scene, avatarStyle === 'mixamo' ? mixamoSystem : null, specialFactory, giCharConfig, mixamoMotion);
           actor.avatarKey = nextKey;
           people.set(p.id, actor);
         } else if(actor.avatarKey !== nextKey){
@@ -2934,12 +3040,13 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
             scene.remove(actor.body);
             actor.label.remove();
             if(actor.mixamo) mixamoSystem.disposeInstance(actor.mixamo);
+            if(actor.mixamoMotion) mixamoMotion.disposeInstance(actor.mixamoMotion);
             const spawnPlayer = (effectiveAvatar !== p.avatar) ? { ...p, avatar: effectiveAvatar } : p;
-            actor = createCharacter(T, spawnPlayer, root, scene, mixamoSystem, specialFactory);
+            actor = createCharacter(T, spawnPlayer, root, scene, avatarStyle === 'mixamo' ? mixamoSystem : null, specialFactory, giCharConfig, mixamoMotion);
             actor.avatarKey = nextKey;
             people.set(p.id, actor);
           } else {
-            updateCharacterAppearance(actor, effectiveAvatar, mixamoSystem);
+            updateCharacterAppearance(actor, effectiveAvatar, avatarStyle === 'mixamo' ? mixamoSystem : null);
           }
         }
         // Giải mã tầng và độ cao ghế của người chơi khác (chỉ tính khi tọa độ/map/seated thay đổi)
@@ -2972,6 +3079,7 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
           isNight: skyFrame.night > 0.25,
           avatarStyle,
           mixamoSystem,
+          mixamoMotion,
           specialFactory,
           T,
           turnRate: playerInput.turnRate,
@@ -2984,9 +3092,14 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
         scene.remove(a.body);
         a.label.remove();
         if(a.mixamo) mixamoSystem.disposeInstance(a.mixamo);
+        if(a.mixamoMotion) mixamoMotion.disposeInstance(a.mixamoMotion);
         people.delete(id);
       }
       realWater.update(realism && !splatOnly,quality,atmosphere.getWeather(),camera,t,dt,lite);
+      const rainFactor = atmosphere.getWeather() === 'rain' ? 1.0 : 0.0;
+      const puddleMirror = realWater.updatePuddleMirror(realism && !splatOnly, quality, rainFactor, camera, t);
+      lastPuddleMirror = puddleMirror;
+      campusShader.setPuddleMirror(puddleMirror);
       splatLayer.update(camera);
       // Cập nhật âm thanh 3D (bước chân theo bề mặt, xe đạp, gió/chim/mưa/dế, đài phun nước!)
       if(self){
@@ -3012,13 +3125,12 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
         const key=atmosphere.getTimeMode()+'|'+atmosphere.getWeather()+'|'+(cut?.building??'')+'|'+quality;
         const moving=shadowFocus.distanceToSquared(sun.target.position)>7;
         const gateMoving=Math.abs(goalOffset-gateOffset)>.03;
-        const interval=quality==='high'?.20:.36;
+        const interval=(quality==='ultra'||quality==='high')?.20:.36;
         if(key!==shadowKey || (t-lastShadow>=interval && (moving || gateMoving || t-lastShadow>1.4))){
           renderer.shadowMap.needsUpdate=true;
           shadowFocus.copy(sun.target.position);lastShadow=t;shadowKey=key;
         }
       }
-      const rainFactor = atmosphere.getWeather() === 'rain' ? 1.0 : 0.0;
       splatLayer.setLighting({
         nightFactor: skyFrame.night,
         rainFactor,
@@ -3028,7 +3140,7 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
       const selfGrounded = self
         ? (Math.abs((self.y ?? 0) - getGroundY(self.x, self.z, self.y ?? 0)) < 0.14 && !self.seated)
         : true;
-      fpvViewmodel.syncLighting(skyFrame, sun.position);
+      fpvViewmodel.syncLighting(skyFrame, sun.position, scene.environment, scene.environmentIntensity);
       fpvViewmodel.update({
         first,
         avatar: localPreviewAvatar || self?.avatar,
@@ -3044,13 +3156,22 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
         lamboColor: self?.lamboColor || 'yellow'
       }, dt, t);
 
-      const usePostFX = realism && quality === 'high';
+      const usePostFX = realism && (quality === 'ultra' || quality === 'high');
+      const aoStrength = splatOnly ? 0.25 : 0.72;
+      const bloomStrength = skyFrame.night > 0.25 ? 0.62 : 0.28;
       postfx.setConfig({
         enabled: usePostFX,
-        aoStrength: splatOnly ? 0.25 : 0.72,
-        bloomStrength: skyFrame.night > 0.25 ? 0.62 : 0.28,
+        ultra: quality === 'ultra',
+        aoStrength,
+        bloomStrength,
+        contactShadows: quality === 'ultra' || quality === 'high',
+        godRays: quality === 'ultra' || quality === 'high',
+        aerialPerspective: true,
         nightFactor: skyFrame.night,
-        rainFactor
+        rainFactor,
+        twilightFactor: skyFrame.twilight,
+        sunDir: skyFrame.sunDirection,
+        sunColor: skyFrame.sunColor
       });
       postfx.render(camera, fpvViewmodel.getOverlay());
       if(showCanvasAfterDraw && !renderer.getContext().isContextLost()){

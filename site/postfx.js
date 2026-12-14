@@ -1,12 +1,14 @@
 // =============================================================================
-// THPT NGUYEN TRAI 3D - ZERO-DEPENDENCY WEBGL2 POST-PROCESSING (Three.js r170)
+// THPT NGUYEN TRAI 3D - AAA WEBGL2 POST-PROCESSING PIPELINE (Three.js r170)
 // Passes:
-//   1. Main Scene -> HDR/LDR Color + DepthTexture render target
-//   2. Horizon/Alchemy SSAO (supports BOTH OrthographicCamera & PerspectiveCamera)
-//      + 2-pass depth-aware bilateral blur
-//   3. Selective Soft-Knee Bloom (1/4-res extract + multi-radius separable blur)
-//   4. Composite + ACES Filmic Tone Mapping + Filmic Color Grading + Vignette
-//   5. FXAA 3.11 edge anti-aliasing to screen
+//   1. Main Scene -> HDR HalfFloat Color + DepthTexture (4x MSAA on Ultra w/ auto-fallback)
+//   2. 5-Tap Depth-Min-Diff GTAO Horizon Occlusion + 8-Step Screen-Space Contact Shadows
+//      + 2-Pass Depth-Aware Bilateral Blur (supports Orthographic & Perspective)
+//   3. 5-Mip Dual-Kawase Pyramid Bloom (1/2 -> 1/4 -> 1/8 -> 1/16 -> 1/32, Karis Extract)
+//   4. 1/4-Res Volumetric Sun Shafts (God Rays) + Tent Blur
+//   5. Composite: GTAO Multi-Bounce Albedo + Contact Shadows + Height-Based Aerial
+//      Perspective (Rayleigh + Mie) + Bloom + God Rays + Exact Three.js r170 AgX
+//   6. FXAA 3.11 Edge Anti-Aliasing to Screen + Depth-Cleared FPV Overlay
 // =============================================================================
 
 const FULLSCREEN_VERT = /* glsl */ `
@@ -18,17 +20,21 @@ void main() {
 `;
 
 // -----------------------------------------------------------------------------
-// Pass 1: View-Space Horizon/Alchemy SSAO (Orthographic + Perspective safe)
+// Pass 1: 5-Tap Depth-Min-Diff GTAO + 8-Step Screen-Space Contact Shadows
+// Output: .r = GTAO visibility, .g = Contact Shadow visibility
 // -----------------------------------------------------------------------------
 const SSAO_FRAG = /* glsl */ `
 uniform sampler2D tDepth;
 uniform mat4 uInvProj;
 uniform mat4 uProj;
 uniform vec2 uResolution;
+uniform vec2 uDepthTexel;
+uniform vec3 uSunViewDir;
 uniform float uIsOrtho;
 uniform float uRadius;
 uniform float uBias;
 uniform float uIntensity;
+uniform float uContactShadows;
 
 varying vec2 vUv;
 
@@ -43,10 +49,37 @@ vec3 getViewPos(vec2 uv, float depth) {
   return view.xyz / (abs(w) > 1e-6 ? w : 1.0);
 }
 
-vec3 getViewNormal(vec3 P) {
-  vec3 n = cross(dFdx(P), dFdy(P));
+// 5-tap depth-min-diff normal reconstruction (zero haloing on pillar/railing edges)
+vec3 getViewNormalMinDiff(vec2 uv, vec3 P) {
+  vec2 dx = vec2(uDepthTexel.x, 0.0);
+  vec2 dy = vec2(0.0, uDepthTexel.y);
+  vec2 uvL = clamp(uv - dx, vec2(0.0005), vec2(0.9995));
+  vec2 uvR = clamp(uv + dx, vec2(0.0005), vec2(0.9995));
+  vec2 uvD = clamp(uv - dy, vec2(0.0005), vec2(0.9995));
+  vec2 uvU = clamp(uv + dy, vec2(0.0005), vec2(0.9995));
+
+  vec3 pL = getViewPos(uvL, texture2D(tDepth, uvL).r);
+  vec3 pR = getViewPos(uvR, texture2D(tDepth, uvR).r);
+  vec3 pD = getViewPos(uvD, texture2D(tDepth, uvD).r);
+  vec3 pU = getViewPos(uvU, texture2D(tDepth, uvU).r);
+
+  vec3 dL = P - pL;
+  vec3 dR = pR - P;
+  vec3 dD = P - pD;
+  vec3 dU = pU - P;
+
+  vec3 hDeriv = (abs(dL.z) < abs(dR.z)) ? dL : dR;
+  vec3 vDeriv = (abs(dD.z) < abs(dU.z)) ? dD : dU;
+
+  vec3 n = cross(hDeriv, vDeriv);
   float len = length(n);
   return (len > 1e-6) ? (n / len) : vec3(0.0, 0.0, 1.0);
+}
+
+float integrateGtaoArc(float h1, float h2, float n) {
+  float a = -cos(2.0 * h1 - n) + cos(n) + 2.0 * h1 * sin(n);
+  float b = -cos(2.0 * h2 - n) + cos(n) + 2.0 * h2 * sin(n);
+  return 0.25 * (a + b);
 }
 
 void main() {
@@ -54,71 +87,130 @@ void main() {
   float isSky = step(0.99985, depth);
 
   vec3 P = getViewPos(vUv, depth);
-  vec3 N = getViewNormal(P);
+  vec3 N = getViewNormalMinDiff(vUv, P);
+  vec3 V = (uIsOrtho > 0.5) ? vec3(0.0, 0.0, 1.0) : normalize(-P);
 
-  // Convert world radius (meters) into UV radius for both Ortho and Perspective
-  float worldR = uRadius * (uIsOrtho > 0.5 ? 1.15 : 0.85);
+  float worldR = uRadius * (uIsOrtho > 0.5 ? 1.15 : 0.90);
   float viewDist = max(-P.z, 0.25);
   vec2 projScale = vec2(abs(uProj[0][0]), abs(uProj[1][1])) * 0.5;
   vec2 uvRadius = (uIsOrtho > 0.5)
     ? (worldR * projScale)
     : ((worldR / viewDist) * projScale);
 
-  // Clamp pixel radius to prevent cache thrashing close-up or subpixel collapse far away
-  vec2 minUv = vec2(2.5) / uResolution;
-  vec2 maxUv = vec2(34.0) / uResolution;
+  vec2 minUv = vec2(3.0) / uResolution;
+  vec2 maxUv = vec2(38.0) / uResolution;
   uvRadius = clamp(uvRadius, minUv, maxUv);
 
-  float noiseAngle = ign(gl_FragCoord.xy) * 6.28318530718;
-  float beta = uBias * (uIsOrtho > 0.5 ? 1.35 : clamp(viewDist * 0.032, 0.35, 2.2));
+  float noise0 = ign(gl_FragCoord.xy);
+  float noise1 = ign(gl_FragCoord.xy + vec2(17.3, 41.7));
+  float rotAngle = noise0 * 3.14159265;
+  float normalBias = uBias * (uIsOrtho > 0.5 ? 0.55 : clamp(viewDist * 0.018, 0.25, 1.2));
+  vec3 PBiased = P + N * normalBias;
 
-  const int SAMPLES = 12;
-  const float GOLDEN_ANGLE = 2.39996322973;
+  const int SLICES = 4;
+  const int STEPS = 2;
+  const float PI = 3.14159265359;
+  const float HALF_PI = 1.57079632679;
 
-  float occ = 0.0;
-  float weightSum = 0.0;
+  float visibilitySum = 0.0;
 
-  for (int i = 0; i < SAMPLES; i++) {
-    float fi = float(i) + 0.5;
-    float frac = fi / float(SAMPLES);
-    float r = sqrt(frac);
-    float theta = fi * GOLDEN_ANGLE + noiseAngle;
+  for (int s = 0; s < SLICES; s++) {
+    float phi = (float(s) + noise1 * 0.85) * (PI / float(SLICES)) + rotAngle;
+    vec2 omega = vec2(cos(phi), sin(phi));
 
-    vec2 offset = vec2(cos(theta), sin(theta)) * r * uvRadius;
-    vec2 sUv = vUv + offset;
-    float inBounds = step(0.001, sUv.x) * step(sUv.x, 0.999) * step(0.001, sUv.y) * step(sUv.y, 0.999);
-    vec2 sUvSafe = clamp(sUv, vec2(0.001), vec2(0.999));
+    vec3 dirVec = vec3(omega.x, omega.y, 0.0);
+    vec3 planeCross = cross(dirVec, V);
+    float planeLen = length(planeCross);
+    vec3 planeN = (planeLen > 1e-5) ? (planeCross / planeLen) : vec3(0.0, 1.0, 0.0);
+    vec3 tangent = cross(V, planeN);
 
-    float sDepth = texture2D(tDepth, sUvSafe).r;
-    float isGeo = step(sDepth, 0.99985);
+    vec3 projN = N - planeN * dot(N, planeN);
+    float projNLen = length(projN);
+    vec3 projNNorm = (projNLen > 1e-5) ? (projN / projNLen) : V;
 
-    vec3 Q = getViewPos(sUvSafe, sDepth);
-    vec3 v = Q - P;
-    float vv = dot(v, v);
-    float dist = sqrt(vv + 1e-5);
-    float vn = dot(v, N);
+    float cosN = clamp(dot(projNNorm, V), -1.0, 1.0);
+    float sinN = dot(projNNorm, tangent);
+    float nAngle = (abs(sinN) + abs(cosN) > 1e-5)
+      ? clamp(atan(sinN, cosN), -HALF_PI * 0.98, HALF_PI * 0.98)
+      : 0.0;
 
-    // Horizon cosine with grazing-angle bias and smooth distance falloff (no halos!)
-    float falloff = clamp(1.0 - dist / worldR, 0.0, 1.0);
-    falloff = falloff * falloff;
-    float cosH = clamp((vn - beta) / max(dist, 1e-4), 0.0, 1.0);
+    float horizonCos1 = cos(clamp(nAngle + HALF_PI, 0.0, PI));
+    float horizonCos2 = cos(clamp(HALF_PI - nAngle, 0.0, PI));
 
-    occ += cosH * falloff * inBounds * isGeo;
-    weightSum += inBounds;
+    for (int j = 0; j < STEPS; j++) {
+      float stepFrac = (float(j) + 0.35 + noise0 * 0.5) / float(STEPS);
+      vec2 offset = omega * (stepFrac * stepFrac) * uvRadius;
+
+      // Positive slice direction (+omega)
+      vec2 uv1 = vUv + offset;
+      float in1 = step(0.001, uv1.x) * step(uv1.x, 0.999) * step(0.001, uv1.y) * step(uv1.y, 0.999);
+      vec2 uv1Safe = clamp(uv1, vec2(0.001), vec2(0.999));
+      float d1 = texture2D(tDepth, uv1Safe).r;
+      float geo1 = step(d1, 0.99985);
+      vec3 v1 = getViewPos(uv1Safe, d1) - PBiased;
+      float dist1 = length(v1);
+      float falloff1 = smoothstep(worldR, worldR * 0.22, dist1) * in1 * geo1;
+      float c1 = dot(v1 / max(dist1, 1e-4), V);
+      horizonCos1 = max(horizonCos1, mix(horizonCos1, c1, falloff1));
+
+      // Negative slice direction (-omega)
+      vec2 uv2 = vUv - offset;
+      float in2 = step(0.001, uv2.x) * step(uv2.x, 0.999) * step(0.001, uv2.y) * step(uv2.y, 0.999);
+      vec2 uv2Safe = clamp(uv2, vec2(0.001), vec2(0.999));
+      float d2 = texture2D(tDepth, uv2Safe).r;
+      float geo2 = step(d2, 0.99985);
+      vec3 v2 = getViewPos(uv2Safe, d2) - PBiased;
+      float dist2 = length(v2);
+      float falloff2 = smoothstep(worldR, worldR * 0.22, dist2) * in2 * geo2;
+      float c2 = dot(v2 / max(dist2, 1e-4), V);
+      horizonCos2 = max(horizonCos2, mix(horizonCos2, c2, falloff2));
+    }
+
+    float h1 = clamp(acos(clamp(horizonCos1, -1.0, 1.0)), 0.0, nAngle + HALF_PI);
+    float h2 = clamp(-acos(clamp(horizonCos2, -1.0, 1.0)), nAngle - HALF_PI, 0.0);
+    visibilitySum += projNLen * integrateGtaoArc(h1, h2, nAngle);
   }
 
-  float ao = 1.0 - clamp((occ / max(weightSum, 1.0)) * 2.25 * uIntensity, 0.0, 0.88);
-  // Subtle distance fade in Perspective so very distant fogged scenery stays clean
-  float distFade = (uIsOrtho > 0.5) ? 1.0 : (1.0 - smoothstep(75.0, 165.0, viewDist));
-  ao = mix(1.0, ao, distFade * (1.0 - isSky));
+  float aoRaw = clamp(visibilitySum / float(SLICES), 0.0, 1.0);
+  float ao = 1.0 - clamp((1.0 - aoRaw) * uIntensity, 0.0, 0.88);
 
-  // Store AO in RGB for bilateral blur
-  gl_FragColor = vec4(ao, ao, ao, 1.0);
+  // 8-Step Screen-Space Contact Shadows along uSunViewDir
+  float rayLen = (uIsOrtho > 0.5) ? 0.88 : clamp(0.45 + viewDist * 0.015, 0.35, 1.15);
+  vec3 rayStep = uSunViewDir * (rayLen / 8.0);
+  float thickness = (uIsOrtho > 0.5) ? 0.55 : clamp(0.18 + viewDist * 0.014, 0.16, 0.72);
+  float startBias = (uIsOrtho > 0.5) ? 0.045 : clamp(0.02 + viewDist * 0.0012, 0.02, 0.08);
+  vec3 rayOrigin = P + N * startBias;
+
+  float contactOcc = 0.0;
+  for (int i = 0; i < 8; i++) {
+    vec3 rayP = rayOrigin + rayStep * (float(i) + 0.35 + noise1 * 0.65);
+    vec4 clipRay = uProj * vec4(rayP, 1.0);
+    float invW = 1.0 / (abs(clipRay.w) > 1e-6 ? clipRay.w : 1.0);
+    vec2 rUv = clipRay.xy * invW * 0.5 + 0.5;
+    float inB = step(0.001, rUv.x) * step(rUv.x, 0.999) * step(0.001, rUv.y) * step(rUv.y, 0.999);
+    vec2 rUvSafe = clamp(rUv, vec2(0.001), vec2(0.999));
+    float sD = texture2D(tDepth, rUvSafe).r;
+    float isGeoS = step(sD, 0.99985);
+    vec3 sampleP = getViewPos(rUvSafe, sD);
+    float depthDiff = sampleP.z - rayP.z;
+    float hit = smoothstep(0.015, 0.055, depthDiff) * (1.0 - smoothstep(thickness * 0.55, thickness, depthDiff));
+    contactOcc = max(contactOcc, hit * inB * isGeoS);
+  }
+
+  float sunFacing = smoothstep(-0.08, 0.18, dot(N, uSunViewDir));
+  float csDistFade = (uIsOrtho > 0.5) ? 1.0 : (1.0 - smoothstep(42.0, 95.0, viewDist));
+  float contactShadow = 1.0 - clamp(contactOcc * uContactShadows * sunFacing * csDistFade * 0.72, 0.0, 0.72);
+
+  float distFade = (uIsOrtho > 0.5) ? 1.0 : (1.0 - smoothstep(78.0, 170.0, viewDist));
+  ao = mix(1.0, ao, distFade * (1.0 - isSky));
+  contactShadow = mix(1.0, contactShadow, 1.0 - isSky);
+
+  gl_FragColor = vec4(ao, contactShadow, ao, 1.0);
 }
 `;
 
 // -----------------------------------------------------------------------------
-// Pass 2: Separable Depth-Aware Bilateral Blur for SSAO
+// Pass 2: Separable Depth-Aware Bilateral Blur for GTAO (.r) & Contact Shadows (.g)
 // -----------------------------------------------------------------------------
 const SSAO_BLUR_FRAG = /* glsl */ `
 uniform sampler2D tAO;
@@ -131,15 +223,15 @@ varying vec2 vUv;
 
 float getViewZ(vec2 uv) {
   float d = texture2D(tDepth, uv).r;
-  if (d >= 0.99985) return -1e4;
   vec4 clip = vec4(uv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
   vec4 view = uInvProj * clip;
   float w = view.w;
-  return view.z / (abs(w) > 1e-6 ? w : 1.0);
+  float z = view.z / (abs(w) > 1e-6 ? w : 1.0);
+  return mix(z, -1e4, step(0.99985, d));
 }
 
 void main() {
-  float centerAO = texture2D(tAO, vUv).r;
+  vec2 centerVal = texture2D(tAO, vUv).rg;
   float centerZ = getViewZ(vUv);
   float isSky = step(centerZ, -5e3);
 
@@ -150,34 +242,44 @@ void main() {
   weights[3] = 0.054054;
   weights[4] = 0.016216;
 
-  float aoSum = centerAO * weights[0];
+  float aoSum = centerVal.r * weights[0];
   float wSum = weights[0];
+  float csSum = centerVal.g * weights[0];
+  float cwSum = weights[0];
 
   for (int i = 1; i <= 4; i++) {
     vec2 off = uTexelStep * float(i);
+    float csTapScale = (i == 1) ? 0.85 : 0.18;
 
     vec2 uvP = clamp(vUv + off, vec2(0.001), vec2(0.999));
     float zP = getViewZ(uvP);
     float dzP = abs(zP - centerZ);
     float wP = weights[i] * exp(-dzP * dzP * uSharpness);
-    aoSum += texture2D(tAO, uvP).r * wP;
+    vec2 sP = texture2D(tAO, uvP).rg;
+    aoSum += sP.r * wP;
     wSum += wP;
+    csSum += sP.g * (wP * csTapScale);
+    cwSum += wP * csTapScale;
 
     vec2 uvN = clamp(vUv - off, vec2(0.001), vec2(0.999));
     float zN = getViewZ(uvN);
     float dzN = abs(zN - centerZ);
     float wN = weights[i] * exp(-dzN * dzN * uSharpness);
-    aoSum += texture2D(tAO, uvN).r * wN;
+    vec2 sN = texture2D(tAO, uvN).rg;
+    aoSum += sN.r * wN;
     wSum += wN;
+    csSum += sN.g * (wN * csTapScale);
+    cwSum += wN * csTapScale;
   }
 
-  float blurred = mix(clamp(aoSum / max(wSum, 1e-5), 0.0, 1.0), 1.0, isSky);
-  gl_FragColor = vec4(blurred, blurred, blurred, 1.0);
+  float blurredAO = mix(clamp(aoSum / max(wSum, 1e-5), 0.0, 1.0), 1.0, isSky);
+  float blurredCS = mix(clamp(csSum / max(cwSum, 1e-5), 0.0, 1.0), 1.0, isSky);
+  gl_FragColor = vec4(blurredAO, blurredCS, blurredAO, 1.0);
 }
 `;
 
 // -----------------------------------------------------------------------------
-// Pass 3: Selective Bloom Bright-Pass Extract (4-tap Karis-weighted downsample)
+// Pass 3A: Selective Bloom Bright-Pass Extract (4-tap Karis-weighted downsample)
 // -----------------------------------------------------------------------------
 const BLOOM_EXTRACT_FRAG = /* glsl */ `
 uniform sampler2D tColor;
@@ -193,7 +295,6 @@ float luma(vec3 c) {
 }
 
 vec3 extractBright(vec3 c) {
-  // Guard against NaN/Inf in HDR buffer
   c = max(c, vec3(0.0));
   c = min(c, vec3(uMaxLuma));
   float br = max(max(c.r, c.g), c.b);
@@ -205,12 +306,11 @@ vec3 extractBright(vec3 c) {
 
 void main() {
   vec2 h = uTexelSize * 0.5;
-  vec3 c0 = texture2D(tColor, vUv + vec2(-h.x, -h.y)).rgb;
-  vec3 c1 = texture2D(tColor, vUv + vec2( h.x, -h.y)).rgb;
-  vec3 c2 = texture2D(tColor, vUv + vec2(-h.x,  h.y)).rgb;
-  vec3 c3 = texture2D(tColor, vUv + vec2( h.x,  h.y)).rgb;
+  vec3 c0 = texture2D(tColor, clamp(vUv + vec2(-h.x, -h.y), vec2(0.001), vec2(0.999))).rgb;
+  vec3 c1 = texture2D(tColor, clamp(vUv + vec2( h.x, -h.y), vec2(0.001), vec2(0.999))).rgb;
+  vec3 c2 = texture2D(tColor, clamp(vUv + vec2(-h.x,  h.y), vec2(0.001), vec2(0.999))).rgb;
+  vec3 c3 = texture2D(tColor, clamp(vUv + vec2( h.x,  h.y), vec2(0.001), vec2(0.999))).rgb;
 
-  // Karis average suppresses single-pixel specular fireflies
   float w0 = 1.0 / (1.0 + luma(max(c0, vec3(0.0))));
   float w1 = 1.0 / (1.0 + luma(max(c1, vec3(0.0))));
   float w2 = 1.0 / (1.0 + luma(max(c2, vec3(0.0))));
@@ -222,26 +322,120 @@ void main() {
 `;
 
 // -----------------------------------------------------------------------------
-// Pass 4: Separable 9-Tap Gaussian Blur for Bloom
+// Pass 3B: Dual-Kawase Pyramid Downsample (5-tap cross-box filter)
 // -----------------------------------------------------------------------------
-const BLOOM_BLUR_FRAG = /* glsl */ `
+const BLOOM_KAWASE_DOWN_FRAG = /* glsl */ `
 uniform sampler2D tInput;
-uniform vec2 uDirection;
+uniform vec2 uHalfPixel;
 
 varying vec2 vUv;
 
 void main() {
-  vec3 sum = texture2D(tInput, vUv).rgb * 0.22702703;
-  sum += texture2D(tInput, clamp(vUv + uDirection * 1.38461538, vec2(0.001), vec2(0.999))).rgb * 0.31621622;
-  sum += texture2D(tInput, clamp(vUv - uDirection * 1.38461538, vec2(0.001), vec2(0.999))).rgb * 0.31621622;
-  sum += texture2D(tInput, clamp(vUv + uDirection * 3.23076923, vec2(0.001), vec2(0.999))).rgb * 0.07027027;
-  sum += texture2D(tInput, clamp(vUv - uDirection * 3.23076923, vec2(0.001), vec2(0.999))).rgb * 0.07027027;
-  gl_FragColor = vec4(max(sum, vec3(0.0)), 1.0);
+  vec3 sum = texture2D(tInput, vUv).rgb * 4.0;
+  sum += texture2D(tInput, clamp(vUv - uHalfPixel, vec2(0.001), vec2(0.999))).rgb;
+  sum += texture2D(tInput, clamp(vUv + uHalfPixel, vec2(0.001), vec2(0.999))).rgb;
+  sum += texture2D(tInput, clamp(vUv + vec2(uHalfPixel.x, -uHalfPixel.y), vec2(0.001), vec2(0.999))).rgb;
+  sum += texture2D(tInput, clamp(vUv - vec2(uHalfPixel.x, -uHalfPixel.y), vec2(0.001), vec2(0.999))).rgb;
+  gl_FragColor = vec4(max(sum * 0.125, vec3(0.0)), 1.0);
 }
 `;
 
 // -----------------------------------------------------------------------------
-// Pass 5: Composite + ACES Filmic Tone Mapping + Color Grading + Vignette -> sRGB
+// Pass 3C: Dual-Kawase Pyramid Upsample (8-tap tent filter + mip accumulate)
+// -----------------------------------------------------------------------------
+const BLOOM_KAWASE_UP_FRAG = /* glsl */ `
+uniform sampler2D tInput;
+uniform sampler2D tAdd;
+uniform vec2 uHalfPixel;
+uniform float uScatter;
+
+varying vec2 vUv;
+
+void main() {
+  vec3 sum = vec3(0.0);
+  sum += texture2D(tInput, clamp(vUv + vec2(-uHalfPixel.x * 2.0, 0.0), vec2(0.001), vec2(0.999))).rgb;
+  sum += texture2D(tInput, clamp(vUv + vec2( uHalfPixel.x * 2.0, 0.0), vec2(0.001), vec2(0.999))).rgb;
+  sum += texture2D(tInput, clamp(vUv + vec2(0.0, -uHalfPixel.y * 2.0), vec2(0.001), vec2(0.999))).rgb;
+  sum += texture2D(tInput, clamp(vUv + vec2(0.0,  uHalfPixel.y * 2.0), vec2(0.001), vec2(0.999))).rgb;
+
+  sum += texture2D(tInput, clamp(vUv + vec2(-uHalfPixel.x,  uHalfPixel.y), vec2(0.001), vec2(0.999))).rgb * 2.0;
+  sum += texture2D(tInput, clamp(vUv + vec2( uHalfPixel.x,  uHalfPixel.y), vec2(0.001), vec2(0.999))).rgb * 2.0;
+  sum += texture2D(tInput, clamp(vUv + vec2(-uHalfPixel.x, -uHalfPixel.y), vec2(0.001), vec2(0.999))).rgb * 2.0;
+  sum += texture2D(tInput, clamp(vUv + vec2( uHalfPixel.x, -uHalfPixel.y), vec2(0.001), vec2(0.999))).rgb * 2.0;
+
+  vec3 upsampled = max(sum * (1.0 / 12.0), vec3(0.0));
+  vec3 baseMip = max(texture2D(tAdd, vUv).rgb, vec3(0.0));
+  gl_FragColor = vec4(baseMip + upsampled * uScatter, 1.0);
+}
+`;
+
+// -----------------------------------------------------------------------------
+// Pass 4A: 1/4-Res Volumetric Sun Shafts (God Rays radial depth raymarch)
+// -----------------------------------------------------------------------------
+const GOD_RAYS_FRAG = /* glsl */ `
+uniform sampler2D tDepth;
+uniform vec2 uSunScreenPos;
+uniform vec3 uSunColor;
+
+varying vec2 vUv;
+
+float ign(vec2 p) {
+  return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+void main() {
+  const int SAMPLES = 16;
+  vec2 toSun = uSunScreenPos - vUv;
+  float distToSun = length(toSun);
+  vec2 rayDir = toSun / max(distToSun, 1e-5);
+  float maxRayDist = min(distToSun, 0.72);
+  vec2 stepUv = rayDir * (maxRayDist / float(SAMPLES));
+
+  float jitter = ign(gl_FragCoord.xy);
+  vec2 uv = vUv + stepUv * jitter;
+  float illumDecay = 1.0;
+  float shafts = 0.0;
+
+  for (int i = 0; i < SAMPLES; i++) {
+    vec2 sUv = clamp(uv, vec2(0.001), vec2(0.999));
+    float inBounds = step(0.001, uv.x) * step(uv.x, 0.999) * step(0.001, uv.y) * step(uv.y, 0.999);
+    float d = texture2D(tDepth, sUv).r;
+    float isSky = step(0.99985, d);
+    shafts += isSky * inBounds * illumDecay;
+    illumDecay *= 0.91;
+    uv += stepUv;
+  }
+
+  shafts /= float(SAMPLES);
+  float sunHalo = exp(-distToSun * 1.85) * 0.85 + 0.15 / (1.0 + distToSun * distToSun * 4.5);
+  vec3 rayColor = max(uSunColor, vec3(0.0)) * shafts * sunHalo;
+  gl_FragColor = vec4(rayColor, 1.0);
+}
+`;
+
+// -----------------------------------------------------------------------------
+// Pass 4B: 1/4-Res God Rays Soft Tent Filter
+// -----------------------------------------------------------------------------
+const GOD_RAYS_BLUR_FRAG = /* glsl */ `
+uniform sampler2D tInput;
+uniform vec2 uTexelSize;
+
+varying vec2 vUv;
+
+void main() {
+  vec2 o = uTexelSize * 1.15;
+  vec3 c = texture2D(tInput, vUv).rgb * 0.28;
+  c += texture2D(tInput, clamp(vUv + vec2(-o.x, -o.y), vec2(0.001), vec2(0.999))).rgb * 0.18;
+  c += texture2D(tInput, clamp(vUv + vec2( o.x, -o.y), vec2(0.001), vec2(0.999))).rgb * 0.18;
+  c += texture2D(tInput, clamp(vUv + vec2(-o.x,  o.y), vec2(0.001), vec2(0.999))).rgb * 0.18;
+  c += texture2D(tInput, clamp(vUv + vec2( o.x,  o.y), vec2(0.001), vec2(0.999))).rgb * 0.18;
+  gl_FragColor = vec4(max(c, vec3(0.0)), 1.0);
+}
+`;
+
+// -----------------------------------------------------------------------------
+// Pass 5: Composite + Multi-Bounce GTAO + Contact Shadows + Aerial Perspective
+//         + Dual-Kawase Bloom + God Rays + Exact Three.js r170 AgX -> sRGB
 // Stores perceptual luma in alpha channel for fast FXAA pass
 // -----------------------------------------------------------------------------
 const COMPOSITE_FRAG = /* glsl */ `
@@ -249,37 +443,89 @@ uniform sampler2D tColor;
 uniform sampler2D tDepth;
 uniform sampler2D tAO;
 uniform sampler2D tBloom;
+uniform sampler2D tGodRays;
+uniform mat4 uInvProj;
+uniform mat4 uCamWorldMatrix;
+uniform vec3 uSunDir;
+uniform vec3 uSunColor;
+uniform float uIsOrtho;
 uniform float uExposure;
 uniform float uAoStrength;
+uniform float uContactShadowStrength;
 uniform float uBloomStrength;
+uniform float uGodRayStrength;
+uniform float uAerialPerspective;
 uniform float uNightFactor;
+uniform float uTwilightFactor;
 uniform float uRainFactor;
 
 varying vec2 vUv;
 
-// Three.js r170 ACESFilmicToneMapping (Stephen Hill fit)
-vec3 RRTAndODTFit(vec3 v) {
-  vec3 a = v * (v + 0.0245786) - 0.000090537;
-  vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081;
-  return a / b;
+// Exact Three.js r170 AgXToneMapping (Rec.2020 inset/outset + 6th-order polynomial)
+const mat3 LINEAR_REC2020_TO_LINEAR_SRGB = mat3(
+  vec3( 1.6605, -0.1246, -0.0182 ),
+  vec3( -0.5876, 1.1329, -0.1006 ),
+  vec3( -0.0728, -0.0083, 1.1187 )
+);
+const mat3 LINEAR_SRGB_TO_LINEAR_REC2020 = mat3(
+  vec3( 0.6274, 0.0691, 0.0164 ),
+  vec3( 0.3293, 0.9195, 0.0880 ),
+  vec3( 0.0433, 0.0113, 0.8956 )
+);
+
+vec3 agxDefaultContrastApprox(vec3 x) {
+  vec3 x2 = x * x;
+  vec3 x4 = x2 * x2;
+  return + 15.5 * x4 * x2
+    - 40.14 * x4 * x
+    + 31.96 * x4
+    - 6.868 * x2 * x
+    + 0.4298 * x2
+    + 0.1191 * x
+    - 0.00232;
 }
 
-vec3 ACESFilmic(vec3 color) {
-  const mat3 ACESInputMat = mat3(
-    vec3(0.59719, 0.07600, 0.02840),
-    vec3(0.35458, 0.90834, 0.13383),
-    vec3(0.04823, 0.01566, 0.83777)
+vec3 AgXToneMapping(vec3 color) {
+  const mat3 AgXInsetMatrix = mat3(
+    vec3( 0.856627153315983, 0.137318972929847, 0.11189821299995 ),
+    vec3( 0.0951212405381588, 0.761241990602591, 0.0767994186031903 ),
+    vec3( 0.0482516061458583, 0.101439036467562, 0.811302368396859 )
   );
-  const mat3 ACESOutputMat = mat3(
-    vec3( 1.60475, -0.10208, -0.00327),
-    vec3(-0.53108,  1.10813, -0.07276),
-    vec3(-0.07367, -0.00605,  1.07602)
+  const mat3 AgXOutsetMatrix = mat3(
+    vec3( 1.1271005818144368, -0.1413297634984383, -0.14132976349843826 ),
+    vec3( -0.11060664309660323, 1.157823702216272, -0.11060664309660294 ),
+    vec3( -0.016493938717834573, -0.016493938717834257, 1.2519364065950405 )
   );
-  color *= uExposure / 0.6;
-  color = ACESInputMat * color;
-  color = RRTAndODTFit(color);
-  color = ACESOutputMat * color;
+  const float AgxMinEv = -12.47393;
+  const float AgxMaxEv = 4.026069;
+
+  color *= uExposure;
+  color = LINEAR_SRGB_TO_LINEAR_REC2020 * color;
+  color = AgXInsetMatrix * color;
+  color = max(color, 1e-10);
+  color = log2(color);
+  color = (color - AgxMinEv) / (AgxMaxEv - AgxMinEv);
+  color = clamp(color, 0.0, 1.0);
+  color = agxDefaultContrastApprox(color);
+  color = AgXOutsetMatrix * color;
+  color = pow(max(vec3(0.0), color), vec3(2.2));
+  color = LINEAR_REC2020_TO_LINEAR_SRGB * color;
   return clamp(color, 0.0, 1.0);
+}
+
+// Jimenez et al. 2016 Multi-Bounce Albedo approximation for GTAO
+vec3 gtaoMultiBounce(float visibility, vec3 albedo) {
+  vec3 a =  2.0404 * albedo - 0.3324;
+  vec3 b = -4.7951 * albedo + 0.6417;
+  vec3 c =  2.7552 * albedo + 0.6903;
+  return max(vec3(visibility), ((visibility * a + b) * visibility + c) * visibility);
+}
+
+vec3 getViewPos(vec2 uv, float depth) {
+  vec4 clip = vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+  vec4 view = uInvProj * clip;
+  float w = view.w;
+  return view.xyz / (abs(w) > 1e-6 ? w : 1.0);
 }
 
 vec3 linearToSRGB(vec3 c) {
@@ -291,50 +537,89 @@ vec3 linearToSRGB(vec3 c) {
 void main() {
   vec3 color = max(texture2D(tColor, vUv).rgb, vec3(0.0));
   float depth = texture2D(tDepth, vUv).r;
-  float aoSample = texture2D(tAO, vUv).r;
+  vec2 aoSample = texture2D(tAO, vUv).rg;
   vec3 bloomSample = max(texture2D(tBloom, vUv).rgb, vec3(0.0));
+  vec3 godRaySample = max(texture2D(tGodRays, vUv).rgb, vec3(0.0));
   float skyMask = step(0.99985, depth);
 
-  // Apply SSAO only to geometry (preserve sky & emissive highlights)
+  float cLuma = dot(color, vec3(0.2126, 0.7152, 0.0722));
+  float emissiveProtect = smoothstep(0.85, 2.2, cLuma);
+
+  // 1. GTAO + Multi-Bounce Albedo on geometry
   if (uAoStrength > 0.001 && skyMask < 0.5) {
-    float cLuma = dot(color, vec3(0.2126, 0.7152, 0.0722));
-    // Emissive lamps / clock / bright highlights resist AO darkening
-    float emissiveProtect = smoothstep(0.85, 2.2, cLuma);
-    float effAo = mix(1.0, aoSample, uAoStrength * (1.0 - emissiveProtect * 0.75));
-    // Slight warm-tinted ambient bounce in occluded crevices so shadows look rich, not muddy grey
-    vec3 aoTint = mix(vec3(0.86, 0.88, 0.95), vec3(1.0), effAo);
-    color *= mix(vec3(effAo), aoTint * effAo, 0.35);
+    float effAo = mix(1.0, aoSample.r, uAoStrength * (1.0 - emissiveProtect * 0.75));
+    vec3 bounceAlbedo = clamp(color / max(1.0, max(color.r, max(color.g, color.b))), 0.0, 1.0);
+    color *= gtaoMultiBounce(effAo, bounceAlbedo);
   }
 
-  // Additive selective bloom
+  // 2. Screen-Space Contact Shadows on geometry
+  if (uContactShadowStrength > 0.001 && skyMask < 0.5) {
+    float effCs = mix(1.0, aoSample.g, uContactShadowStrength * (1.0 - emissiveProtect * 0.85));
+    color *= effCs;
+  }
+
+  // 3. Height-Based Atmospheric Aerial Perspective (Rayleigh + Mie forward scatter)
+  if (uAerialPerspective > 0.5 && skyMask < 0.5) {
+    vec3 viewPos = getViewPos(vUv, depth);
+    vec3 worldPos = (uCamWorldMatrix * vec4(viewPos, 1.0)).xyz;
+    vec3 camPos = uCamWorldMatrix[3].xyz;
+    vec3 toFrag = worldPos - camPos;
+    float dist = length(toFrag);
+    vec3 rayDir = toFrag / max(dist, 1e-4);
+
+    float startDist = (uIsOrtho > 0.5) ? 42.0 : 18.0;
+    float aerialDist = max(0.0, dist - startDist);
+    float altitude = max(0.0, worldPos.y);
+    float heightFalloff = exp(-altitude * 0.045);
+    float baseDensity = mix(0.0020, 0.0050, uRainFactor) * (1.0 - 0.35 * uNightFactor);
+    float fogAmt = 1.0 - exp(-aerialDist * baseDensity * heightFalloff);
+    fogAmt = clamp(fogAmt, 0.0, mix(0.38, 0.62, uRainFactor));
+
+    float sunAlign = max(0.0, dot(rayDir, uSunDir));
+    vec3 dayRayleigh = mix(vec3(0.40, 0.66, 0.94), vec3(0.64, 0.50, 0.62), uTwilightFactor * 0.75);
+    vec3 nightRayleigh = vec3(0.032, 0.052, 0.105);
+    vec3 rainHaze = mix(vec3(0.34, 0.42, 0.49), vec3(0.038, 0.055, 0.095), uNightFactor);
+    vec3 rayleighCol = mix(mix(dayRayleigh, nightRayleigh, uNightFactor), rainHaze, uRainFactor * 0.85);
+
+    float miePhase = pow(sunAlign, 6.0) * 0.45 + pow(sunAlign, 24.0) * 0.55;
+    vec3 mieCol = uSunColor * mix(1.0, 1.35, uTwilightFactor) * (1.0 - uNightFactor * 0.85) * (1.0 - uRainFactor * 0.80);
+    vec3 aerialColor = rayleighCol + mieCol * miePhase * 0.65;
+
+    color = mix(color, aerialColor, fogAmt * (1.0 - emissiveProtect * 0.5));
+  }
+
+  // 4. Additive 5-Mip Dual-Kawase Bloom
   if (uBloomStrength > 0.001) {
     float nightBoost = 1.0 + uNightFactor * 0.48;
-    color += bloomSample * uBloomStrength * nightBoost;
+    color += bloomSample * (uBloomStrength * 0.36 * nightBoost);
   }
 
-  // ACES Filmic tone mapping
-  vec3 mapped = ACESFilmic(color);
+  // 5. Additive Volumetric Sun Shafts (God Rays)
+  if (uGodRayStrength > 0.001) {
+    color += godRaySample * uGodRayStrength;
+  }
 
-  // Subtle filmic color grading (authentic sunlit warmth in day, rich deep blue at night, cool cinema in rain)
+  // 6. Three.js r170 AgX Tone Mapping
+  vec3 mapped = AgXToneMapping(color);
+
+  // Subtle cinema polish without crushing AgX saturation
   float lum = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
-  // Gentle saturation & contrast polish
-  float satBoost = mix(1.05, 0.94, uRainFactor * 0.75);
+  float satBoost = mix(1.02, 0.94, uRainFactor * 0.70);
   mapped = mix(vec3(lum), mapped, satBoost);
-  // Subtle split-tone shadows / highlights
-  vec3 dayShadowTint = vec3(0.97, 0.99, 1.03);
-  vec3 dayHiTint     = vec3(1.02, 1.005, 0.985);
-  vec3 nightShadowTint = vec3(0.90, 0.95, 1.08);
-  vec3 nightHiTint     = vec3(1.04, 0.99, 0.94);
+
+  vec3 dayShadowTint = vec3(0.985, 0.995, 1.015);
+  vec3 dayHiTint     = vec3(1.01, 1.002, 0.99);
+  vec3 nightShadowTint = vec3(0.92, 0.96, 1.06);
+  vec3 nightHiTint     = vec3(1.03, 0.995, 0.95);
   vec3 shTint = mix(dayShadowTint, nightShadowTint, uNightFactor);
   vec3 hiTint = mix(dayHiTint, nightHiTint, uNightFactor);
   mapped *= mix(shTint, hiTint, smoothstep(0.15, 0.78, lum));
-  // Mild rain atmospheric cool veil
-  mapped = mix(mapped, mapped * vec3(0.95, 0.98, 1.04), uRainFactor * 0.32);
+  mapped = mix(mapped, mapped * vec3(0.95, 0.98, 1.04), uRainFactor * 0.28);
 
   // Subtle natural vignette
   vec2 centered = (vUv - 0.5) * vec2(1.12, 1.0);
-  float vig = smoothstep(0.42, 1.05, length(centered));
-  float vigStrength = mix(0.13, 0.22, max(uNightFactor, uRainFactor * 0.6));
+  float vig = smoothstep(0.44, 1.06, length(centered));
+  float vigStrength = mix(0.11, 0.20, max(uNightFactor, uRainFactor * 0.6));
   mapped *= (1.0 - vig * vigStrength);
 
   // Encode to sRGB and store perceptual luma in alpha for FXAA
@@ -441,7 +726,6 @@ void main() {
   bool correctVariation = ((isDir1 ? lumaEnd1 : lumaEnd2) < 0.0) != isLumaCenterSmaller;
   float finalOffset = correctVariation ? pixelOffset : 0.0;
 
-  // Sub-pixel aliasing filter (mild so textures stay crisp)
   float subpixAvg = (1.0 / 12.0) * (2.0 * subpixNSWE + lumaNW + lumaNE + lumaSW + lumaSE);
   float subpixA = clamp(abs(subpixAvg - lumaM) * subpixRcpRange, 0.0, 1.0);
   float subpixB = (-2.0 * subpixA + 3.0) * subpixA * subpixA;
@@ -458,6 +742,11 @@ void main() {
 }
 `;
 
+function smoothstepJS(edge0, edge1, x) {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
 export function createPostFX(T, renderer, scene) {
   const isWebGL2 = !!renderer?.capabilities?.isWebGL2;
   const hasHalfFloat = isWebGL2 && (
@@ -465,13 +754,23 @@ export function createPostFX(T, renderer, scene) {
     renderer.extensions?.has?.('EXT_color_buffer_half_float')
   );
   const hdrType = hasHalfFloat ? T.HalfFloatType : T.UnsignedByteType;
+  const glCtx = renderer.getContext?.();
+  const maxSamples = (isWebGL2 && hasHalfFloat && glCtx) ? (glCtx.getParameter(glCtx.MAX_SAMPLES) || 0) : 0;
+  let msaaSupported = isWebGL2 && hasHalfFloat && maxSamples >= 4;
 
   const config = {
     enabled: false,
+    ultra: false,
     aoStrength: 0.55,
     bloomStrength: 0.28,
+    contactShadows: true,
+    godRays: true,
+    aerialPerspective: true,
     nightFactor: 0.0,
-    rainFactor: 0.0
+    rainFactor: 0.0,
+    twilightFactor: 0.0,
+    sunDir: new T.Vector3(0.68, 0.56, 0.48).normalize(),
+    sunColor: new T.Color(0xfff4e7)
   };
 
   // Single fullscreen triangle (faster & seam-free vs 2-triangle quad)
@@ -509,10 +808,13 @@ export function createPostFX(T, renderer, scene) {
     uInvProj: { value: new T.Matrix4() },
     uProj: { value: new T.Matrix4() },
     uResolution: { value: new T.Vector2(1, 1) },
+    uDepthTexel: { value: new T.Vector2(1, 1) },
+    uSunViewDir: { value: new T.Vector3(0.5, 0.7, 0.5).normalize() },
     uIsOrtho: { value: 0 },
-    uRadius: { value: 0.85 },
+    uRadius: { value: 0.90 },
     uBias: { value: 0.032 },
-    uIntensity: { value: 1.0 }
+    uIntensity: { value: 1.0 },
+    uContactShadows: { value: 1.0 }
   });
 
   const ssaoBlurMat = makeShader(SSAO_BLUR_FRAG, {
@@ -531,9 +833,27 @@ export function createPostFX(T, renderer, scene) {
     uMaxLuma: { value: 8.0 }
   });
 
-  const bloomBlurMat = makeShader(BLOOM_BLUR_FRAG, {
+  const bloomDownMat = makeShader(BLOOM_KAWASE_DOWN_FRAG, {
     tInput: { value: null },
-    uDirection: { value: new T.Vector2(1, 0) }
+    uHalfPixel: { value: new T.Vector2(1, 1) }
+  });
+
+  const bloomUpMat = makeShader(BLOOM_KAWASE_UP_FRAG, {
+    tInput: { value: null },
+    tAdd: { value: null },
+    uHalfPixel: { value: new T.Vector2(1, 1) },
+    uScatter: { value: 0.72 }
+  });
+
+  const godRaysMat = makeShader(GOD_RAYS_FRAG, {
+    tDepth: { value: null },
+    uSunScreenPos: { value: new T.Vector2(0.5, 0.5) },
+    uSunColor: { value: new T.Color(0xfff4e7) }
+  });
+
+  const godRaysBlurMat = makeShader(GOD_RAYS_BLUR_FRAG, {
+    tInput: { value: null },
+    uTexelSize: { value: new T.Vector2(1, 1) }
   });
 
   const compositeMat = makeShader(COMPOSITE_FRAG, {
@@ -541,10 +861,20 @@ export function createPostFX(T, renderer, scene) {
     tDepth: { value: null },
     tAO: { value: null },
     tBloom: { value: null },
-    uExposure: { value: 1.05 },
+    tGodRays: { value: null },
+    uInvProj: { value: new T.Matrix4() },
+    uCamWorldMatrix: { value: new T.Matrix4() },
+    uSunDir: { value: new T.Vector3(0.68, 0.56, 0.48).normalize() },
+    uSunColor: { value: new T.Color(0xfff4e7) },
+    uIsOrtho: { value: 0 },
+    uExposure: { value: 1.06 },
     uAoStrength: { value: config.aoStrength },
+    uContactShadowStrength: { value: 1.0 },
     uBloomStrength: { value: config.bloomStrength },
+    uGodRayStrength: { value: 0.0 },
+    uAerialPerspective: { value: 1.0 },
     uNightFactor: { value: 0.0 },
+    uTwilightFactor: { value: 0.0 },
     uRainFactor: { value: 0.0 }
   });
 
@@ -553,17 +883,28 @@ export function createPostFX(T, renderer, scene) {
     uTexelSize: { value: new T.Vector2(1, 1) }
   });
 
+  const BLOOM_MIPS = 5;
   let sceneRT = null;
   let aoRT = null;
   let aoBlurRT = null;
-  let bloomRT1 = null;
-  let bloomRT2 = null;
+  const bloomDownRTs = new Array(BLOOM_MIPS).fill(null);
+  const bloomUpRTs = new Array(BLOOM_MIPS - 1).fill(null);
+  let godRaysRT1 = null;
+  let godRaysRT2 = null;
   let gradeRT = null;
 
   let curW = 0;
   let curH = 0;
+  let curMsaa = false;
   let disposed = false;
+
+  // Pre-allocated scratch objects for zero-GC render()
   const tmpSize = new T.Vector2();
+  const tmpVec3 = new T.Vector3();
+  const tmpCamFwd = new T.Vector3();
+  const tmpVec4 = new T.Vector4();
+  const tmpSunScreen = new T.Vector2(0.5, 0.5);
+  const tmpSunViewDir = new T.Vector3(0.5, 0.7, 0.5).normalize();
 
   function disposeTargets() {
     if (sceneRT) {
@@ -573,25 +914,20 @@ export function createPostFX(T, renderer, scene) {
     }
     aoRT?.dispose(); aoRT = null;
     aoBlurRT?.dispose(); aoBlurRT = null;
-    bloomRT1?.dispose(); bloomRT1 = null;
-    bloomRT2?.dispose(); bloomRT2 = null;
+    for (let i = 0; i < bloomDownRTs.length; i++) {
+      bloomDownRTs[i]?.dispose();
+      bloomDownRTs[i] = null;
+    }
+    for (let i = 0; i < bloomUpRTs.length; i++) {
+      bloomUpRTs[i]?.dispose();
+      bloomUpRTs[i] = null;
+    }
+    godRaysRT1?.dispose(); godRaysRT1 = null;
+    godRaysRT2?.dispose(); godRaysRT2 = null;
     gradeRT?.dispose(); gradeRT = null;
   }
 
-  function allocateTargets(bw, bh) {
-    bw = Math.max(2, Math.round(bw));
-    bh = Math.max(2, Math.round(bh));
-    if (bw === curW && bh === curH && sceneRT) return;
-
-    disposeTargets();
-    curW = bw;
-    curH = bh;
-
-    const halfW = Math.max(2, Math.floor(bw * 0.5));
-    const halfH = Math.max(2, Math.floor(bh * 0.5));
-    const quarterW = Math.max(2, Math.floor(bw * 0.25));
-    const quarterH = Math.max(2, Math.floor(bh * 0.25));
-
+  function createSceneTarget(bw, bh, samples) {
     // Fresh DepthTexture on every resize avoids Three.js r170 stale depthTexture.image bug
     const depthTex = new T.DepthTexture(bw, bh);
     depthTex.format = T.DepthFormat;
@@ -599,7 +935,7 @@ export function createPostFX(T, renderer, scene) {
     depthTex.minFilter = T.NearestFilter;
     depthTex.magFilter = T.NearestFilter;
 
-    sceneRT = new T.WebGLRenderTarget(bw, bh, {
+    return new T.WebGLRenderTarget(bw, bh, {
       type: hdrType,
       format: T.RGBAFormat,
       minFilter: T.LinearFilter,
@@ -609,8 +945,52 @@ export function createPostFX(T, renderer, scene) {
       depthBuffer: true,
       stencilBuffer: false,
       depthTexture: depthTex,
+      samples,
       generateMipmaps: false
     });
+  }
+
+  function allocateTargets(bw, bh) {
+    bw = Math.max(2, Math.round(bw));
+    bh = Math.max(2, Math.round(bh));
+    const wantMsaa = !!(config.ultra && msaaSupported);
+    if (bw === curW && bh === curH && wantMsaa === curMsaa && sceneRT) return;
+
+    disposeTargets();
+    curW = bw;
+    curH = bh;
+
+    const prevTarget = renderer.getRenderTarget?.() ?? null;
+    let useSamples = wantMsaa ? Math.min(4, maxSamples) : 0;
+    sceneRT = createSceneTarget(bw, bh, useSamples);
+
+    if (useSamples > 0 && glCtx) {
+      let ok = false;
+      try {
+        while (glCtx.getError() !== glCtx.NO_ERROR) {}
+        renderer.setRenderTarget(sceneRT);
+        const status = glCtx.checkFramebufferStatus(glCtx.FRAMEBUFFER);
+        const err = glCtx.getError();
+        ok = (status === glCtx.FRAMEBUFFER_COMPLETE) && (err === glCtx.NO_ERROR);
+      } catch {
+        ok = false;
+      } finally {
+        renderer.setRenderTarget(prevTarget);
+      }
+      if (!ok) {
+        sceneRT.depthTexture?.dispose?.();
+        sceneRT.dispose();
+        msaaSupported = false;
+        useSamples = 0;
+        sceneRT = createSceneTarget(bw, bh, 0);
+      }
+    }
+    curMsaa = useSamples > 0;
+
+    const halfW = Math.max(2, Math.floor(bw * 0.5));
+    const halfH = Math.max(2, Math.floor(bh * 0.5));
+    const quarterW = Math.max(2, Math.floor(bw * 0.25));
+    const quarterH = Math.max(2, Math.floor(bh * 0.25));
 
     const aoOpts = {
       type: T.UnsignedByteType,
@@ -637,8 +1017,19 @@ export function createPostFX(T, renderer, scene) {
       stencilBuffer: false,
       generateMipmaps: false
     };
-    bloomRT1 = new T.WebGLRenderTarget(quarterW, quarterH, bloomOpts);
-    bloomRT2 = new T.WebGLRenderTarget(quarterW, quarterH, bloomOpts);
+    let mw = halfW;
+    let mh = halfH;
+    for (let i = 0; i < BLOOM_MIPS; i++) {
+      bloomDownRTs[i] = new T.WebGLRenderTarget(mw, mh, bloomOpts);
+      if (i < BLOOM_MIPS - 1) {
+        bloomUpRTs[i] = new T.WebGLRenderTarget(mw, mh, bloomOpts);
+      }
+      mw = Math.max(2, Math.floor(mw * 0.5));
+      mh = Math.max(2, Math.floor(mh * 0.5));
+    }
+
+    godRaysRT1 = new T.WebGLRenderTarget(quarterW, quarterH, bloomOpts);
+    godRaysRT2 = new T.WebGLRenderTarget(quarterW, quarterH, bloomOpts);
 
     gradeRT = new T.WebGLRenderTarget(bw, bh, {
       type: T.UnsignedByteType,
@@ -653,7 +1044,9 @@ export function createPostFX(T, renderer, scene) {
     });
 
     ssaoMat.uniforms.uResolution.value.set(halfW, halfH);
+    ssaoMat.uniforms.uDepthTexel.value.set(1 / bw, 1 / bh);
     bloomExtractMat.uniforms.uTexelSize.value.set(1 / bw, 1 / bh);
+    godRaysBlurMat.uniforms.uTexelSize.value.set(1 / quarterW, 1 / quarterH);
     fxaaMat.uniforms.uTexelSize.value.set(1 / bw, 1 / bh);
   }
 
@@ -665,17 +1058,35 @@ export function createPostFX(T, renderer, scene) {
 
   function setConfig(next = {}) {
     if (next.enabled !== undefined) config.enabled = !!next.enabled;
+    if (next.ultra !== undefined) config.ultra = !!next.ultra;
     if (typeof next.aoStrength === 'number' && Number.isFinite(next.aoStrength)) {
       config.aoStrength = Math.max(0, Math.min(1.5, next.aoStrength));
     }
     if (typeof next.bloomStrength === 'number' && Number.isFinite(next.bloomStrength)) {
       config.bloomStrength = Math.max(0, Math.min(2.0, next.bloomStrength));
     }
+    if (next.contactShadows !== undefined) config.contactShadows = !!next.contactShadows;
+    if (next.godRays !== undefined) config.godRays = !!next.godRays;
+    if (next.aerialPerspective !== undefined) config.aerialPerspective = !!next.aerialPerspective;
     if (typeof next.nightFactor === 'number' && Number.isFinite(next.nightFactor)) {
       config.nightFactor = Math.max(0, Math.min(1, next.nightFactor));
     }
     if (typeof next.rainFactor === 'number' && Number.isFinite(next.rainFactor)) {
       config.rainFactor = Math.max(0, Math.min(1, next.rainFactor));
+    }
+    if (typeof next.twilightFactor === 'number' && Number.isFinite(next.twilightFactor)) {
+      config.twilightFactor = Math.max(0, Math.min(1, next.twilightFactor));
+    }
+    if (next.sunDir && typeof next.sunDir.x === 'number' && typeof next.sunDir.y === 'number' && typeof next.sunDir.z === 'number') {
+      const lenSq = next.sunDir.x * next.sunDir.x + next.sunDir.y * next.sunDir.y + next.sunDir.z * next.sunDir.z;
+      if (Number.isFinite(lenSq) && lenSq > 1e-8) {
+        config.sunDir.set(next.sunDir.x, next.sunDir.y, next.sunDir.z).normalize();
+      }
+    }
+    if (next.sunColor !== undefined && next.sunColor !== null) {
+      if (next.sunColor.isColor) config.sunColor.copy(next.sunColor);
+      else if (typeof next.sunColor.r === 'number') config.sunColor.setRGB(next.sunColor.r, next.sunColor.g, next.sunColor.b);
+      else config.sunColor.set(next.sunColor);
     }
   }
 
@@ -709,14 +1120,15 @@ export function createPostFX(T, renderer, scene) {
       return;
     }
 
-    // Ensure targets match current drawing buffer size even if resize() wasn't called yet
+    // Ensure targets match current drawing buffer size and Ultra MSAA state
     renderer.getDrawingBufferSize(tmpSize);
     if (tmpSize.x < 2 || tmpSize.y < 2) return;
-    if (tmpSize.x !== curW || tmpSize.y !== curH || !sceneRT) {
+    const wantMsaa = !!(config.ultra && msaaSupported);
+    if (tmpSize.x !== curW || tmpSize.y !== curH || wantMsaa !== curMsaa || !sceneRT) {
       allocateTargets(tmpSize.x, tmpSize.y);
     }
 
-    // 1. Render main 3D scene into color + depth target
+    // 1. Render main 3D scene into color + depth target (4x MSAA on Ultra when supported)
     renderer.autoClear = true;
     renderer.setRenderTarget(sceneRT);
     renderer.render(scene, camera);
@@ -725,14 +1137,24 @@ export function createPostFX(T, renderer, scene) {
     renderer.shadowMap.enabled = false;
     renderer.autoClear = false;
 
-    // 2. SSAO + 2-pass bilateral blur
+    const isOrtho = camera.isOrthographicCamera ? 1.0 : 0.0;
+    const sunElev = smoothstepJS(0.01, 0.16, config.sunDir.y);
+    const nightFade = 1.0 - smoothstepJS(0.25, 0.72, config.nightFactor);
+
+    // 2. GTAO + Screen-Space Contact Shadows + 2-Pass Bilateral Blur
     const doAO = config.aoStrength > 0.005;
-    if (doAO) {
-      const isOrtho = camera.isOrthographicCamera ? 1.0 : 0.0;
+    const contactShadowWeight = config.contactShadows ? (sunElev * nightFade * (1.0 - config.rainFactor * 0.55)) : 0.0;
+    const doContactShadows = contactShadowWeight > 0.02;
+
+    if (doAO || doContactShadows) {
+      tmpSunViewDir.copy(config.sunDir).transformDirection(camera.matrixWorldInverse).normalize();
       ssaoMat.uniforms.tDepth.value = sceneRT.depthTexture;
       ssaoMat.uniforms.uProj.value.copy(camera.projectionMatrix);
       ssaoMat.uniforms.uInvProj.value.copy(camera.projectionMatrixInverse);
+      ssaoMat.uniforms.uSunViewDir.value.copy(tmpSunViewDir);
       ssaoMat.uniforms.uIsOrtho.value = isOrtho;
+      ssaoMat.uniforms.uIntensity.value = doAO ? 1.05 : 0.0;
+      ssaoMat.uniforms.uContactShadows.value = doContactShadows ? contactShadowWeight : 0.0;
       drawPass(ssaoMat, aoRT);
 
       const invHalfW = 1 / aoRT.width;
@@ -752,7 +1174,7 @@ export function createPostFX(T, renderer, scene) {
       drawPass(ssaoBlurMat, aoRT);
     }
 
-    // 3. Selective Bloom (extract + 2-stage separable Gaussian blur)
+    // 3. 5-Mip Dual-Kawase Pyramid Bloom (1/2 -> 1/4 -> 1/8 -> 1/16 -> 1/32 -> back to 1/2)
     const doBloom = config.bloomStrength > 0.005;
     if (doBloom) {
       const baseThresh = hasHalfFloat ? 1.04 : 0.80;
@@ -760,46 +1182,91 @@ export function createPostFX(T, renderer, scene) {
       bloomExtractMat.uniforms.tColor.value = sceneRT.texture;
       bloomExtractMat.uniforms.uThreshold.value = baseThresh + (nightThresh - baseThresh) * config.nightFactor;
       bloomExtractMat.uniforms.uKnee.value = hasHalfFloat ? 0.52 : 0.35;
-      drawPass(bloomExtractMat, bloomRT1);
+      drawPass(bloomExtractMat, bloomDownRTs[0]);
 
-      const invBW = 1 / bloomRT1.width;
-      const invBH = 1 / bloomRT1.height;
+      // Downsample pyramid: 0 -> 1 -> 2 -> 3 -> 4
+      for (let i = 0; i < BLOOM_MIPS - 1; i++) {
+        const src = bloomDownRTs[i];
+        const dst = bloomDownRTs[i + 1];
+        bloomDownMat.uniforms.tInput.value = src.texture;
+        bloomDownMat.uniforms.uHalfPixel.value.set(1 / src.width, 1 / src.height);
+        drawPass(bloomDownMat, dst);
+      }
 
-      // Tight glow blur H + V
-      bloomBlurMat.uniforms.tInput.value = bloomRT1.texture;
-      bloomBlurMat.uniforms.uDirection.value.set(invBW, 0);
-      drawPass(bloomBlurMat, bloomRT2);
-
-      bloomBlurMat.uniforms.tInput.value = bloomRT2.texture;
-      bloomBlurMat.uniforms.uDirection.value.set(0, invBH);
-      drawPass(bloomBlurMat, bloomRT1);
-
-      // Soft wide halo blur H + V
-      bloomBlurMat.uniforms.tInput.value = bloomRT1.texture;
-      bloomBlurMat.uniforms.uDirection.value.set(invBW * 2.0, 0);
-      drawPass(bloomBlurMat, bloomRT2);
-
-      bloomBlurMat.uniforms.tInput.value = bloomRT2.texture;
-      bloomBlurMat.uniforms.uDirection.value.set(0, invBH * 2.0);
-      drawPass(bloomBlurMat, bloomRT1);
+      // Upsample pyramid: (4 + 3) -> up[3] -> ... -> up[0]
+      let prevTex = bloomDownRTs[BLOOM_MIPS - 1].texture;
+      let prevW = bloomDownRTs[BLOOM_MIPS - 1].width;
+      let prevH = bloomDownRTs[BLOOM_MIPS - 1].height;
+      for (let i = BLOOM_MIPS - 2; i >= 0; i--) {
+        const addRT = bloomDownRTs[i];
+        const outRT = bloomUpRTs[i];
+        bloomUpMat.uniforms.tInput.value = prevTex;
+        bloomUpMat.uniforms.tAdd.value = addRT.texture;
+        bloomUpMat.uniforms.uHalfPixel.value.set(0.5 / prevW, 0.5 / prevH);
+        bloomUpMat.uniforms.uScatter.value = config.ultra ? 0.76 : 0.68;
+        drawPass(bloomUpMat, outRT);
+        prevTex = outRT.texture;
+        prevW = outRT.width;
+        prevH = outRT.height;
+      }
     }
 
-    // 4. Composite + ACES Filmic + Color Grading + Vignette -> gradeRT (sRGB + luma in .a)
+    // 4. 1/4-Res Volumetric Sun Shafts (God Rays)
+    camera.getWorldDirection(tmpCamFwd);
+    tmpVec3.copy(camera.position).addScaledVector(config.sunDir, 200.0);
+    tmpVec4.set(tmpVec3.x, tmpVec3.y, tmpVec3.z, 1.0)
+      .applyMatrix4(camera.matrixWorldInverse)
+      .applyMatrix4(camera.projectionMatrix);
+    const clipW = tmpVec4.w;
+    if (clipW > 1e-4) {
+      tmpSunScreen.set((tmpVec4.x / clipW) * 0.5 + 0.5, (tmpVec4.y / clipW) * 0.5 + 0.5);
+    }
+    const sunFacing = tmpCamFwd.dot(config.sunDir);
+    const facingFade = isOrtho > 0.5 ? 0.36 : smoothstepJS(-0.12, 0.32, sunFacing);
+    const screenDist = Math.hypot(tmpSunScreen.x - 0.5, tmpSunScreen.y - 0.5);
+    const edgeFade = 1.0 - smoothstepJS(0.85, 2.2, screenDist);
+    const rainFade = 1.0 - config.rainFactor * 0.65;
+    const godRayStrength = (config.godRays && clipW > 1e-4)
+      ? (0.34 * sunElev * nightFade * rainFade * facingFade * edgeFade * (1.0 + config.twilightFactor * 0.45))
+      : 0.0;
+
+    if (godRayStrength > 0.004) {
+      godRaysMat.uniforms.tDepth.value = sceneRT.depthTexture;
+      godRaysMat.uniforms.uSunScreenPos.value.copy(tmpSunScreen);
+      godRaysMat.uniforms.uSunColor.value.copy(config.sunColor);
+      drawPass(godRaysMat, godRaysRT1);
+
+      godRaysBlurMat.uniforms.tInput.value = godRaysRT1.texture;
+      drawPass(godRaysBlurMat, godRaysRT2);
+    }
+
+    // 5. Composite + Multi-Bounce GTAO + Contact Shadows + Aerial Perspective + AgX -> gradeRT
     compositeMat.uniforms.tColor.value = sceneRT.texture;
     compositeMat.uniforms.tDepth.value = sceneRT.depthTexture;
     compositeMat.uniforms.tAO.value = aoRT.texture;
-    compositeMat.uniforms.tBloom.value = bloomRT1.texture;
-    compositeMat.uniforms.uExposure.value = renderer.toneMappingExposure ?? 1.05;
+    compositeMat.uniforms.tBloom.value = bloomUpRTs[0].texture;
+    compositeMat.uniforms.tGodRays.value = godRaysRT2.texture;
+    compositeMat.uniforms.uInvProj.value.copy(camera.projectionMatrixInverse);
+    compositeMat.uniforms.uCamWorldMatrix.value.copy(camera.matrixWorld);
+    compositeMat.uniforms.uSunDir.value.copy(config.sunDir);
+    compositeMat.uniforms.uSunColor.value.copy(config.sunColor);
+    compositeMat.uniforms.uIsOrtho.value = isOrtho;
+    compositeMat.uniforms.uExposure.value = renderer.toneMappingExposure ?? 1.06;
     compositeMat.uniforms.uAoStrength.value = doAO ? config.aoStrength : 0.0;
+    compositeMat.uniforms.uContactShadowStrength.value = doContactShadows ? 1.0 : 0.0;
     compositeMat.uniforms.uBloomStrength.value = doBloom ? config.bloomStrength : 0.0;
+    compositeMat.uniforms.uGodRayStrength.value = godRayStrength > 0.004 ? godRayStrength : 0.0;
+    compositeMat.uniforms.uAerialPerspective.value = config.aerialPerspective ? 1.0 : 0.0;
     compositeMat.uniforms.uNightFactor.value = config.nightFactor;
+    compositeMat.uniforms.uTwilightFactor.value = config.twilightFactor;
     compositeMat.uniforms.uRainFactor.value = config.rainFactor;
     drawPass(compositeMat, gradeRT);
 
-    // 5. FXAA -> screen
+    // 6. FXAA -> screen
     fxaaMat.uniforms.tInput.value = gradeRT.texture;
     drawPass(fxaaMat, prevTarget);
 
+    // 7. Depth-cleared FPV Viewmodel Overlay (AgX-matched via renderer.toneMapping)
     if (overlay && overlay.enabled && overlay.scene && overlay.camera) {
       renderer.setRenderTarget(prevTarget);
       renderer.autoClear = false;
@@ -819,7 +1286,10 @@ export function createPostFX(T, renderer, scene) {
     ssaoMat.dispose();
     ssaoBlurMat.dispose();
     bloomExtractMat.dispose();
-    bloomBlurMat.dispose();
+    bloomDownMat.dispose();
+    bloomUpMat.dispose();
+    godRaysMat.dispose();
+    godRaysBlurMat.dispose();
     compositeMat.dispose();
     fxaaMat.dispose();
   }

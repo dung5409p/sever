@@ -632,7 +632,7 @@ export function updateCharacterAppearance(actor, avatar, mixamoSystem = null){
   }
 }
 
-export function createCharacter(T, player, root, scene, mixamoSystem = null, specialFactory = null){
+export function createCharacter(T, player, root, scene, mixamoSystem = null, specialFactory = null, giConfig = null, mixamoMotion = null){
   if(specialFactory) specialItemsFactory = specialFactory;
   const outfit = normalizeAvatar(player.avatar ?? avatarDefaults);
   const skinHex = skinTones[outfit.skin] ?? '#ffd9c3';
@@ -1018,6 +1018,7 @@ export function createCharacter(T, player, root, scene, mixamoSystem = null, spe
     mixamo.group.visible = false;
     bikeTilt.add(mixamo.group);
   }
+  const mixamoMotionInst = mixamoMotion ? mixamoMotion.createInstance() : null;
 
   const initHp = Number.isFinite(player.hp) ? player.hp : 100;
   const initMaxHp = Number.isFinite(player.maxHp) ? player.maxHp : 100;
@@ -1027,6 +1028,7 @@ export function createCharacter(T, player, root, scene, mixamoSystem = null, spe
     _T: T,
     rootEl: root,
     body, bikeTilt, rig, pelvis, torso, head, hairDynamic, hips, knees, feet, arms, elbows,
+    hipHeight, wasRetargeting: false,
     forearmMeshes,
     mats: {skinMat, faceMat, hairMat, capMat, torsoMat, sleeveMat, pantsMat, accentMat},
     garmentParts: {roundCollar, shirtCollars, mandarinCollar, hoodieHood, hoodieHoodMat, aodaiPanels, aodaiMat, vestTie},
@@ -1047,7 +1049,7 @@ export function createCharacter(T, player, root, scene, mixamoSystem = null, spe
     tankRecoil: 0,
     faceMat, faceOpenT, faceBlinkT, blinkTimer: 2.5 + Math.random() * 2.5, isBlinking: false,
     bike:{group:bikeGroup, wheels:[wFront, wBack], tilt:bikeTilt, pitch:0, headLensMat, tailLightMat, headBeam, beamMat},
-    mixamo, outfit, avatarKey,
+    mixamo, mixamoMotion: mixamoMotionInst, outfit, avatarKey,
     gait: {
       smoothSpeed: 0,
       prevSpeed: 0,
@@ -1073,6 +1075,28 @@ export function createCharacter(T, player, root, scene, mixamoSystem = null, spe
     phase:0, yaw:0, prevY:startY, landSquash:0,
     label, labelText, adminBadge, lastTransform: '', look: avatarKey
   };
+
+  const resolvedGI = giConfig?.giVolume ? giConfig : scene?.userData?.campusGIConfig;
+  if(resolvedGI?.giVolume?.applyToMaterial){
+    const giSeen = new Set();
+    const applyGiTree = obj => {
+      obj?.traverse?.(child => {
+        if(!child.isMesh) return;
+        const list = Array.isArray(child.material) ? child.material : [child.material];
+        for(const matItem of list){
+          if(!matItem || giSeen.has(matItem)) continue;
+          giSeen.add(matItem);
+          resolvedGI.giVolume.applyToMaterial(matItem, {
+            nightUniform: resolvedGI.nightUniform,
+            strengthUniform: resolvedGI.strengthUniform,
+            isCharacter: true
+          });
+        }
+      });
+    };
+    applyGiTree(rig);
+    applyGiTree(bikeGroup);
+  }
 
   applyClassicAppearance(actor, outfit);
   return actor;
@@ -1133,8 +1157,26 @@ function updateOverheadHp(actor, p, dt){
   }
 }
 
+function resetClassicRigQuaternions(actor){
+  actor.rig.rotation.set(0, 0, 0);
+  actor.rig.position.y = 0;
+  actor.rig.scale.set(1, 1, 1);
+  actor.pelvis.position.set(0, hipHeight, 0);
+  actor.pelvis.quaternion.identity();
+  actor.torso.quaternion.identity();
+  actor.head.quaternion.identity();
+  for(let i = 0; i < 2; i++){
+    actor.arms[i].quaternion.identity();
+    actor.elbows[i].quaternion.identity();
+    actor.hips[i].quaternion.identity();
+    actor.knees[i].quaternion.identity();
+    actor.feet[i].quaternion.identity();
+  }
+  actor.wasRetargeting = false;
+}
+
 // Cập nhật dáng đi, chạy, nhảy, tiếp đất, ngồi, đạp xe, xe đặc biệt, vật phẩm cầm tay & chớp mắt
-export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected, findSeat, getSurfaceY, nightAmt = 0, isNight = nightAmt > 0.25, avatarStyle = 'mixamo', mixamoSystem = null, specialFactory = null, T = null, turnRate: extTurnRate, accel: extAccel, viewWidth = 0, viewHeight = 0}){
+export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected, findSeat, getSurfaceY, nightAmt = 0, isNight = nightAmt > 0.25, avatarStyle = 'classic', mixamoSystem = null, mixamoMotion = null, specialFactory = null, T = null, turnRate: extTurnRate, accel: extAccel, viewWidth = 0, viewHeight = 0}){
   const {body, rig, pelvis, torso, head, hairDynamic, hips, knees, feet, arms, elbows, bike, label} = actor;
   const Three = T || actor._T;
   const safeDt = clamp(Number.isFinite(dt) ? dt : 0.016, 0.001, 0.1);
@@ -1276,8 +1318,11 @@ export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected
   }
 
   const emote = p.emote && p.emoteEnd > t * 1000 && !p.seated && !onBike && !inClosedVehicle && !inAir;
-  if(!inClosedVehicle){
+  if(inClosedVehicle){
+    if(actor.wasRetargeting) resetClassicRigQuaternions(actor);
+  } else {
     if(useMixamo){
+      if(actor.wasRetargeting) resetClassicRigQuaternions(actor);
       actor.mixamo.group.position.y = p.seated ? Math.max(-0.22, (seating?.height ?? 0.50) - 0.52) : onBike ? 0.24 : 0;
       mixamoSystem.updateInstance(actor.mixamo, {
         speed: velocity,
@@ -1304,7 +1349,6 @@ export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected
         if(fore?.isBone) fore.quaternion.multiply(actor.handSync.foreLiftQ);
       }
     } else {
-      // Biomechanical Classic Gait with continuous moveBlend/runBlend and exponential joint damping
       const gait = actor.gait;
       const targetSpeed = (p.seated || onBike || inAir || emote) ? 0 : velocity;
       gait.smoothSpeed = damp(gait.smoothSpeed, targetSpeed, targetSpeed > gait.smoothSpeed ? 14 : 11, safeDt);
@@ -1320,9 +1364,6 @@ export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected
         actor.phase += safeDt * 2.1;
       }
 
-      const squashOffset = Math.sin(actor.landSquash * Math.PI) * 0.09;
-      const running = gait.runBlend > 0.5;
-
       // Vật lý tóc đuôi ngựa / tóc dài bồng bềnh
       const targetHairLift = inAir ? clamp(-vy * 0.07 + 0.24, -0.22, 0.60)
         : gait.moveBlend > 0.05 ? lerp(0.14, 0.44, gait.runBlend) * gait.moveBlend + Math.abs(Math.sin(actor.phase)) * 0.15 * gait.moveBlend
@@ -1330,160 +1371,197 @@ export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected
       hairDynamic.rotation.x = damp(hairDynamic.rotation.x, targetHairLift, 11, safeDt);
       hairDynamic.rotation.z = damp(hairDynamic.rotation.z, gait.moveBlend > 0.05 ? Math.sin(actor.phase) * 0.09 * gait.moveBlend : Math.sin(t * 1.3) * 0.025, 11, safeDt);
 
-      rig.scale.set(1 + squashOffset * 0.7, 1 - squashOffset * 0.9, 1 + squashOffset * 0.7);
+      const retargeted = Boolean(
+        !onBike &&
+        mixamoMotion &&
+        actor.mixamoMotion &&
+        mixamoMotion.updateAndApply(actor.mixamoMotion, actor, {
+          speed: velocity,
+          grounded: !inAir,
+          vy,
+          seated: Boolean(p.seated),
+          seatHeight: seating?.height,
+          emote: emote ? p.emote : null,
+          held: p.held,
+          turnRate: actor.gait.turnRate,
+          accel: computedAccel,
+          dt: safeDt
+        })
+      );
 
-      // Compute target pose for all joints, then exponentially damp for silky transitions
-      let rigY = 0, rigBankZ = 0;
-      let pelvisX = 0, pelvisYaw = 0;
-      let torsoX = 0, torsoY = 0, torsoZ = 0;
-      let headX = 0, headY = 0, headZ = 0;
-      const hipX = [0, 0], hipZ = [0, 0], kneeX = [0, 0], footX = [0, 0];
-      const armX = [0, 0], armZ = [-0.22, 0.22], elbowX = [-0.10, -0.10];
-
-      if(emote){
-        const beat = t * 9;
-        for(let i = 0; i < 2; i++){
-          const side = i === 0 ? -1 : 1;
-          armZ[i] = side * 0.22; elbowX[i] = -0.14;
-          if(p.emote === 'dance'){
-            const swing = Math.sin(beat + i * Math.PI);
-            hipX[i] = swing * 0.35;
-            kneeX[i] = 0.2 + Math.max(0, swing) * 0.45;
-            armX[i] = -0.85 + swing * 0.62;
-            armZ[i] = side * (0.65 + 0.24 * swing);
-            elbowX[i] = -0.8;
-          } else if(p.emote === 'meditate'){
-            hipX[i] = -1.26; hipZ[i] = side * 0.55;
-            kneeX[i] = 1.72;
-            armX[i] = -0.66; armZ[i] = side * 0.34;
-            elbowX[i] = -0.5;
-          }
-        }
-        if(p.emote === 'wave'){
-          armX[1] = -2.25;
-          armZ[1] = 0.55 + Math.sin(beat) * 0.28;
-          elbowX[1] = -0.42 + Math.cos(beat) * 0.2;
-          headZ = -0.12;
-        } else if(p.emote === 'dance'){
-          rigY = Math.abs(Math.sin(beat)) * 0.15;
-          torsoZ = Math.sin(beat) * 0.16;
-          headZ = -torsoZ * 0.6;
-        } else {
-          rigY = -hipHeight + .16 + Math.sin(t * 1.8) * .01;
-          headX = 0.13;
-        }
-      } else if(p.seated){
-        rigY = (seating?.height ?? .50) + hipPadding - hipHeight;
-        torsoX = -0.04 + Math.sin(t * 1.8) * 0.015;
-        headY = Math.sin(t * 0.9) * 0.10;
-        headX = 0.03;
-        for(let i = 0; i < 2; i++){
-          const s = i === 0 ? -1 : 1;
-          hipX[i] = -1.55; kneeX[i] = 1.49;
-          armX[i] = -0.42; armZ[i] = s * 0.20; elbowX[i] = -0.45;
-        }
-      } else if(onBike){
-        rigY = .72 - hipHeight;
-        torsoX = .24 + tilt * .28;
-        headX = -.18 + tilt * .41;
-        for(let i = 0; i < 2; i++){
-          const s = i === 0 ? -1 : 1;
-          const ped = moving ? Math.sin(actor.phase * 1.1 + i * Math.PI) : (i ? 0.3 : -0.3);
-          hipX[i] = -1.22 + ped * 0.27;
-          kneeX[i] = 1.68 - ped * 0.28;
-          footX[i] = 0.18 - ped * 0.16;
-          armX[i] = -1.02; armZ[i] = s * 0.18; elbowX[i] = -0.22;
-        }
-      } else if(inAir){
-        const rise = clamp(vy / 7.5, -1, 1);
-        rigY = 0.02;
-        torsoX = 0.10 - rise * 0.10;
-        headX = -0.08;
-        hipX[0] = -0.62 - rise * 0.20; kneeX[0] = 0.85; footX[0] = 0.18;
-        hipX[1] = 0.24 - rise * 0.22;  kneeX[1] = 0.52; footX[1] = 0.25;
-        for(let i = 0; i < 2; i++){
-          const s = i === 0 ? -1 : 1;
-          armX[i] = -0.65 - rise * 0.45; armZ[i] = s * 0.46; elbowX[i] = -0.52;
+      if(retargeted){
+        actor.wasRetargeting = true;
+        if((p.held === 'ak47' || p.held === 'lighter') && !emote && !p.seated){
+          const walkBob = moving ? Math.sin(actor.phase) * 0.065 * gait.moveBlend : Math.sin(t * 2.0) * 0.015;
+          const targetArmX = (p.held === 'ak47' ? -0.48 : -0.52) + walkBob;
+          const targetArmZ = p.held === 'ak47' ? -0.14 : -0.18;
+          const targetElbowX = p.held === 'ak47' ? -0.88 : -0.86;
+          arms[0].rotation.x = damp(arms[0].rotation.x, targetArmX, 16, safeDt);
+          arms[0].rotation.y = damp(arms[0].rotation.y, 0, 16, safeDt);
+          arms[0].rotation.z = damp(arms[0].rotation.z, targetArmZ, 16, safeDt);
+          elbows[0].rotation.x = damp(elbows[0].rotation.x, targetElbowX, 16, safeDt);
+          elbows[0].rotation.y = damp(elbows[0].rotation.y, 0, 16, safeDt);
+          elbows[0].rotation.z = damp(elbows[0].rotation.z, 0, 16, safeDt);
         }
       } else {
-        // Continuous Idle <-> Walk <-> Run biomechanical blend
-        const mb = gait.moveBlend;
-        const rb = gait.runBlend;
-        const stride = lerp(0.52, 0.92, rb);
-        const comBob = -Math.cos(actor.phase * 2) * lerp(0.022, 0.056, rb) + lerp(0.0, 0.026, rb);
-        const breath = Math.sin(actor.phase) * 0.014;
+        if(actor.wasRetargeting) resetClassicRigQuaternions(actor);
+        // Biomechanical Classic Gait with continuous moveBlend/runBlend and exponential joint damping
+        const squashOffset = Math.sin(actor.landSquash * Math.PI) * 0.09;
+        rig.scale.set(1 + squashOffset * 0.7, 1 - squashOffset * 0.9, 1 + squashOffset * 0.7);
 
-        rigY = lerp(breath, comBob, mb) - squashOffset * 0.5;
-        rigBankZ = clamp(-gait.turnRate * 0.042 * mb, -0.14, 0.14);
+        // Compute target pose for all joints, then exponentially damp for silky transitions
+        let rigY = 0, rigBankZ = 0;
+        let pelvisX = 0, pelvisYaw = 0;
+        let torsoX = 0, torsoY = 0, torsoZ = 0;
+        let headX = 0, headY = 0, headZ = 0;
+        const hipX = [0, 0], hipZ = [0, 0], kneeX = [0, 0], footX = [0, 0];
+        const armX = [0, 0], armZ = [-0.22, 0.22], elbowX = [-0.10, -0.10];
 
-        pelvisYaw = Math.sin(actor.phase) * lerp(0.06, 0.11, rb) * mb;
-        pelvisX = Math.cos(actor.phase) * lerp(0.018, 0.012, rb) * mb;
+        if(emote){
+          const beat = t * 9;
+          for(let i = 0; i < 2; i++){
+            const side = i === 0 ? -1 : 1;
+            armZ[i] = side * 0.22; elbowX[i] = -0.14;
+            if(p.emote === 'dance'){
+              const swing = Math.sin(beat + i * Math.PI);
+              hipX[i] = swing * 0.35;
+              kneeX[i] = 0.2 + Math.max(0, swing) * 0.45;
+              armX[i] = -0.85 + swing * 0.62;
+              armZ[i] = side * (0.65 + 0.24 * swing);
+              elbowX[i] = -0.8;
+            } else if(p.emote === 'meditate'){
+              hipX[i] = -1.26; hipZ[i] = side * 0.55;
+              kneeX[i] = 1.72;
+              armX[i] = -0.66; armZ[i] = side * 0.34;
+              elbowX[i] = -0.5;
+            }
+          }
+          if(p.emote === 'wave'){
+            armX[1] = -2.25;
+            armZ[1] = 0.55 + Math.sin(beat) * 0.28;
+            elbowX[1] = -0.42 + Math.cos(beat) * 0.2;
+            headZ = -0.12;
+          } else if(p.emote === 'dance'){
+            rigY = Math.abs(Math.sin(beat)) * 0.15;
+            torsoZ = Math.sin(beat) * 0.16;
+            headZ = -torsoZ * 0.6;
+          } else {
+            rigY = -hipHeight + .16 + Math.sin(t * 1.8) * .01;
+            headX = 0.13;
+          }
+        } else if(p.seated){
+          rigY = (seating?.height ?? .50) + hipPadding - hipHeight;
+          torsoX = -0.04 + Math.sin(t * 1.8) * 0.015;
+          headY = Math.sin(t * 0.9) * 0.10;
+          headX = 0.03;
+          for(let i = 0; i < 2; i++){
+            const s = i === 0 ? -1 : 1;
+            hipX[i] = -1.55; kneeX[i] = 1.49;
+            armX[i] = -0.42; armZ[i] = s * 0.20; elbowX[i] = -0.45;
+          }
+        } else if(onBike){
+          rigY = .72 - hipHeight;
+          torsoX = .24 + tilt * .28;
+          headX = -.18 + tilt * .41;
+          for(let i = 0; i < 2; i++){
+            const s = i === 0 ? -1 : 1;
+            const ped = moving ? Math.sin(actor.phase * 1.1 + i * Math.PI) : (i ? 0.3 : -0.3);
+            hipX[i] = -1.22 + ped * 0.27;
+            kneeX[i] = 1.68 - ped * 0.28;
+            footX[i] = 0.18 - ped * 0.16;
+            armX[i] = -1.02; armZ[i] = s * 0.18; elbowX[i] = -0.22;
+          }
+        } else if(inAir){
+          const rise = clamp(vy / 7.5, -1, 1);
+          rigY = 0.02;
+          torsoX = 0.10 - rise * 0.10;
+          headX = -0.08;
+          hipX[0] = -0.62 - rise * 0.20; kneeX[0] = 0.85; footX[0] = 0.18;
+          hipX[1] = 0.24 - rise * 0.22;  kneeX[1] = 0.52; footX[1] = 0.25;
+          for(let i = 0; i < 2; i++){
+            const s = i === 0 ? -1 : 1;
+            armX[i] = -0.65 - rise * 0.45; armZ[i] = s * 0.46; elbowX[i] = -0.52;
+          }
+        } else {
+          // Continuous Idle <-> Walk <-> Run biomechanical blend
+          const mb = gait.moveBlend;
+          const rb = gait.runBlend;
+          const stride = lerp(0.52, 0.92, rb);
+          const comBob = -Math.cos(actor.phase * 2) * lerp(0.022, 0.056, rb) + lerp(0.0, 0.026, rb);
+          const breath = Math.sin(actor.phase) * 0.014;
 
-        const accelLean = clamp(computedAccel * 0.007, -0.07, 0.08);
-        torsoX = lerp(0.05, 0.18, rb) * mb + accelLean * mb;
-        torsoY = -pelvisYaw * 1.35;
-        torsoZ = Math.sin(actor.phase) * lerp(0.026, 0.052, rb) * mb;
+          rigY = lerp(breath, comBob, mb) - squashOffset * 0.5;
+          rigBankZ = clamp(-gait.turnRate * 0.042 * mb, -0.14, 0.14);
 
-        headX = lerp(Math.sin(actor.phase * 0.5) * 0.025, lerp(-0.02, -0.10, rb), mb);
-        headY = lerp(Math.sin(actor.phase * 0.35) * 0.07, -torsoY * 0.35, mb);
-        headZ = lerp(Math.sin(actor.phase * 0.28) * 0.03, -torsoZ * 0.65, mb);
+          pelvisYaw = Math.sin(actor.phase) * lerp(0.06, 0.11, rb) * mb;
+          pelvisX = Math.cos(actor.phase) * lerp(0.018, 0.012, rb) * mb;
 
-        for(let i = 0; i < 2; i++){
-          const s = i === 0 ? -1 : 1;
-          const ph = actor.phase + i * Math.PI;
-          const sn = Math.sin(ph);
-          const cs = Math.cos(ph);
-          const swingFwd = Math.max(0, sn);
-          const pushBack = Math.max(0, -sn);
-          const midSwing = Math.max(0, cs);
-          const midStance = Math.max(0, -cs);
+          const accelLean = clamp(computedAccel * 0.007, -0.07, 0.08);
+          torsoX = lerp(0.05, 0.18, rb) * mb + accelLean * mb;
+          torsoY = -pelvisYaw * 1.35;
+          torsoZ = Math.sin(actor.phase) * lerp(0.026, 0.052, rb) * mb;
 
-          const walkHip = -sn * stride + lerp(0.03, 0.08, rb);
-          const walkKnee = midSwing * lerp(0.58, 1.24, rb)
-            + midStance * lerp(0.14, 0.28, rb)
-            + pushBack * lerp(0.16, 0.42, rb);
-          const walkFoot = -swingFwd * (0.24 + rb * 0.10) * (1 - midSwing * 0.4)
-            + pushBack * (0.34 + rb * 0.22)
-            - (walkHip + walkKnee) * 0.15;
+          headX = lerp(Math.sin(actor.phase * 0.5) * 0.025, lerp(-0.02, -0.10, rb), mb);
+          headY = lerp(Math.sin(actor.phase * 0.35) * 0.07, -torsoY * 0.35, mb);
+          headZ = lerp(Math.sin(actor.phase * 0.28) * 0.03, -torsoZ * 0.65, mb);
 
-          const walkArm = sn * lerp(0.46, 0.92, rb);
-          const walkElbow = -lerp(0.24, 0.88, rb) - Math.max(0, -sn) * lerp(0.24, 0.34, rb);
+          for(let i = 0; i < 2; i++){
+            const s = i === 0 ? -1 : 1;
+            const ph = actor.phase + i * Math.PI;
+            const sn = Math.sin(ph);
+            const cs = Math.cos(ph);
+            const swingFwd = Math.max(0, sn);
+            const pushBack = Math.max(0, -sn);
+            const midSwing = Math.max(0, cs);
+            const midStance = Math.max(0, -cs);
 
-          hipX[i] = lerp(0, walkHip, mb);
-          kneeX[i] = lerp(0.04, walkKnee, mb);
-          footX[i] = lerp(0, walkFoot, mb);
-          armX[i] = lerp(Math.sin(actor.phase + i * Math.PI) * 0.04, walkArm, mb);
-          armZ[i] = s * lerp(0.20, lerp(0.22, 0.30, rb), mb);
-          elbowX[i] = lerp(-0.10, walkElbow, mb);
+            const walkHip = -sn * stride + lerp(0.03, 0.08, rb);
+            const walkKnee = midSwing * lerp(0.58, 1.24, rb)
+              + midStance * lerp(0.14, 0.28, rb)
+              + pushBack * lerp(0.16, 0.42, rb);
+            const walkFoot = -swingFwd * (0.24 + rb * 0.10) * (1 - midSwing * 0.4)
+              + pushBack * (0.34 + rb * 0.22)
+              - (walkHip + walkKnee) * 0.15;
+
+            const walkArm = sn * lerp(0.46, 0.92, rb);
+            const walkElbow = -lerp(0.24, 0.88, rb) - Math.max(0, -sn) * lerp(0.24, 0.34, rb);
+
+            hipX[i] = lerp(0, walkHip, mb);
+            kneeX[i] = lerp(0.04, walkKnee, mb);
+            footX[i] = lerp(0, walkFoot, mb);
+            armX[i] = lerp(Math.sin(actor.phase + i * Math.PI) * 0.04, walkArm, mb);
+            armZ[i] = s * lerp(0.20, lerp(0.22, 0.30, rb), mb);
+            elbowX[i] = lerp(-0.10, walkElbow, mb);
+          }
         }
-      }
 
-      if((p.held === 'ak47' || p.held === 'lighter') && !emote && !p.seated && !onBike){
-        const walkBob = moving ? Math.sin(actor.phase) * 0.065 * gait.moveBlend : Math.sin(t * 2.0) * 0.015;
-        armX[0] = (p.held === 'ak47' ? -0.48 : -0.52) + walkBob;
-        armZ[0] = p.held === 'ak47' ? -0.14 : -0.18;
-        elbowX[0] = p.held === 'ak47' ? -0.88 : -0.86;
-      }
+        if((p.held === 'ak47' || p.held === 'lighter') && !emote && !p.seated && !onBike){
+          const walkBob = moving ? Math.sin(actor.phase) * 0.065 * gait.moveBlend : Math.sin(t * 2.0) * 0.015;
+          armX[0] = (p.held === 'ak47' ? -0.48 : -0.52) + walkBob;
+          armZ[0] = p.held === 'ak47' ? -0.14 : -0.18;
+          elbowX[0] = p.held === 'ak47' ? -0.88 : -0.86;
+        }
 
-      const jLambda = 16;
-      rig.position.y = damp(rig.position.y, rigY, jLambda, safeDt);
-      rig.rotation.z = damp(rig.rotation.z, rigBankZ, 11, safeDt);
-      pelvis.position.x = damp(pelvis.position.x, pelvisX, jLambda, safeDt);
-      pelvis.rotation.y = damp(pelvis.rotation.y, pelvisYaw, jLambda, safeDt);
-      torso.rotation.x = damp(torso.rotation.x, torsoX, jLambda, safeDt);
-      torso.rotation.y = damp(torso.rotation.y, torsoY, jLambda, safeDt);
-      torso.rotation.z = damp(torso.rotation.z, torsoZ, jLambda, safeDt);
-      head.rotation.x = damp(head.rotation.x, headX, jLambda, safeDt);
-      head.rotation.y = damp(head.rotation.y, headY, jLambda, safeDt);
-      head.rotation.z = damp(head.rotation.z, headZ, jLambda, safeDt);
-      for(let i = 0; i < 2; i++){
-        hips[i].rotation.x = damp(hips[i].rotation.x, hipX[i], jLambda, safeDt);
-        hips[i].rotation.z = damp(hips[i].rotation.z, hipZ[i], jLambda, safeDt);
-        knees[i].rotation.x = damp(knees[i].rotation.x, kneeX[i], jLambda, safeDt);
-        feet[i].rotation.x = damp(feet[i].rotation.x, footX[i], jLambda, safeDt);
-        arms[i].rotation.x = damp(arms[i].rotation.x, armX[i], jLambda, safeDt);
-        arms[i].rotation.z = damp(arms[i].rotation.z, armZ[i], jLambda, safeDt);
-        elbows[i].rotation.x = damp(elbows[i].rotation.x, elbowX[i], jLambda, safeDt);
+        const jLambda = 16;
+        rig.position.y = damp(rig.position.y, rigY, jLambda, safeDt);
+        rig.rotation.z = damp(rig.rotation.z, rigBankZ, 11, safeDt);
+        pelvis.position.x = damp(pelvis.position.x, pelvisX, jLambda, safeDt);
+        pelvis.rotation.y = damp(pelvis.rotation.y, pelvisYaw, jLambda, safeDt);
+        torso.rotation.x = damp(torso.rotation.x, torsoX, jLambda, safeDt);
+        torso.rotation.y = damp(torso.rotation.y, torsoY, jLambda, safeDt);
+        torso.rotation.z = damp(torso.rotation.z, torsoZ, jLambda, safeDt);
+        head.rotation.x = damp(head.rotation.x, headX, jLambda, safeDt);
+        head.rotation.y = damp(head.rotation.y, headY, jLambda, safeDt);
+        head.rotation.z = damp(head.rotation.z, headZ, jLambda, safeDt);
+        for(let i = 0; i < 2; i++){
+          hips[i].rotation.x = damp(hips[i].rotation.x, hipX[i], jLambda, safeDt);
+          hips[i].rotation.z = damp(hips[i].rotation.z, hipZ[i], jLambda, safeDt);
+          knees[i].rotation.x = damp(knees[i].rotation.x, kneeX[i], jLambda, safeDt);
+          feet[i].rotation.x = damp(feet[i].rotation.x, footX[i], jLambda, safeDt);
+          arms[i].rotation.x = damp(arms[i].rotation.x, armX[i], jLambda, safeDt);
+          arms[i].rotation.z = damp(arms[i].rotation.z, armZ[i], jLambda, safeDt);
+          elbows[i].rotation.x = damp(elbows[i].rotation.x, elbowX[i], jLambda, safeDt);
+        }
       }
     }
   }
@@ -1562,7 +1640,7 @@ export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected
       ? 1.85
       : useMixamo
         ? (p.seated ? (seating?.height ?? 0.50) + 1.15 : (actor.outfit?.gender === 'female' ? 1.85 : 1.91))
-        : (rig.position.y + hipHeight + head.position.y + .61);
+        : (rig.position.y + pelvis.position.y + head.position.y + .61);
   projected.set(body.position.x, body.position.y + labelHeight, body.position.z).project(camera);
   const isHidden = !body.visible || projected.z > 1 || projected.z < -1;
   if(label.hidden !== isHidden) label.hidden = isHidden;

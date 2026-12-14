@@ -97,9 +97,9 @@ void main(){
   }else if(ray.y>.014){
     float y=max(ray.y,.075);
     float visible=smoothstep(.014,.11,ray.y);
-    int steps=skyTier==2?14:7;
+    int steps=skyTier==3?20:(skyTier==2?14:7);
     vec3 accumulated=vec3(0.0);
-    for(int i=0;i<14;i++){
+    for(int i=0;i<20;i++){
       if(i>=steps || opacity>.99)break;
       float layer=(float(i)+.5)/float(steps);
       vec3 p=ray*((360.0+layer*155.0-cameraPosition.y)/y)+cameraPosition;
@@ -108,10 +108,16 @@ void main(){
         float shade=density(p+skySun*72.0,clamp(layer+skySun.y*.25,0.0,1.0));
         float lit=clamp(.47+.60*layer+.42*(cloud-shade),.17,1.0);
         vec3 dark=mix(vec3(.28,.36,.47),vec3(.17,.21,.26),skyWeather);
+        if(skyTier==3){
+          dark+=vec3(.025,.055,.105)*(1.0-skyNight)*(1.0-skyWeather*.7);
+        }
         vec3 light=mix(vec3(.99,1.0,1.0),skySunTint*1.15,.6*skyTwilight);
         vec3 cloudRgb=mix(dark,light,lit)*(1.0-.44*skyWeather);
         cloudRgb=mix(cloudRgb,vec3(.013,.020,.036)*(.55+lit),skyNight);
-        cloudRgb+=skySunTint*pow(sunDot,26.0)*.20*(1.0-skyNight)*(1.0-skyWeather);
+        float silverLining=(skyTier==3)
+          ? (pow(sunDot,12.0)*.14+pow(sunDot,48.0)*.36)*(1.0-cloud*.45)
+          : pow(sunDot,26.0)*.20;
+        cloudRgb+=skySunTint*silverLining*(1.0-skyNight)*(1.0-skyWeather*.78);
         float a=1.0-exp(-cloud*4.2/(float(steps)*max(.30,ray.y)));
         float contribution=(1.0-opacity)*a;
         accumulated+=cloudRgb*contribution;
@@ -126,22 +132,110 @@ void main(){
   #include <colorspace_fragment>
 }`
   });
-  const dome=new T.Mesh(new T.SphereGeometry(170,36,24),material);
+  const domeGeo=new T.SphereGeometry(170,36,24);
+  const dome=new T.Mesh(domeGeo,material);
   dome.frustumCulled=false;dome.renderOrder=-1000;
   scene.add(dome);
+
+  // Lazy HDR IBL cubemap + PMREM state
+  let envScene=null, envDome=null, cubeRT=null, cubeCamera=null, pmrem=null, envRT=null;
+  let cachedNight=-1, cachedTwilight=-1, cachedWeather=-1;
+  const cachedSun=new T.Vector3(0,0,0);
+  let disposed=false;
+
+  function getEnvTexture(renderer){
+    if(disposed || !renderer) return envRT?.texture ?? null;
+    const gl=renderer.getContext?.();
+    if(gl && gl.isContextLost?.()) return envRT?.texture ?? null;
+
+    const dirty=!envRT
+      || Math.abs(lighting.skyNight.value-cachedNight)>.025
+      || Math.abs(lighting.skyTwilight.value-cachedTwilight)>.025
+      || Math.abs(lighting.skyWeather.value-cachedWeather)>.04
+      || cachedSun.dot(lighting.skySun.value)<.996;
+
+    if(!dirty) return envRT.texture;
+
+    if(!uniforms.clouds.value) uniforms.clouds.value=cloudNoise(T);
+    if(!envScene){
+      const isWebGL2=!!renderer.capabilities?.isWebGL2;
+      const hasHalfFloat=isWebGL2 && (
+        renderer.extensions?.has?.('EXT_color_buffer_float') ||
+        renderer.extensions?.has?.('EXT_color_buffer_half_float')
+      );
+      envScene=new T.Scene();
+      envDome=new T.Mesh(domeGeo,material);
+      envDome.frustumCulled=false;
+      envScene.add(envDome);
+      cubeRT=new T.WebGLCubeRenderTarget(128,{
+        type:hasHalfFloat?T.HalfFloatType:T.UnsignedByteType,
+        generateMipmaps:true,
+        minFilter:T.LinearMipmapLinearFilter
+      });
+      cubeCamera=new T.CubeCamera(0.5,500,cubeRT);
+      cubeCamera.position.set(0,0,0);
+      envScene.add(cubeCamera);
+      pmrem=new T.PMREMGenerator(renderer);
+    }
+
+    const prevTarget=renderer.getRenderTarget();
+    const prevToneMapping=renderer.toneMapping;
+    const prevShadowAuto=renderer.shadowMap.autoUpdate;
+    const prevShadowEnabled=renderer.shadowMap.enabled;
+    const prevAutoClear=renderer.autoClear;
+    const prevSkyTier=uniforms.skyTier.value;
+    try{
+      uniforms.skyTier.value=Math.max(1,prevSkyTier);
+      renderer.toneMapping=T.NoToneMapping;
+      renderer.shadowMap.autoUpdate=false;
+      renderer.shadowMap.enabled=false;
+      renderer.autoClear=true;
+      cubeCamera.update(renderer,envScene);
+      const nextRT=pmrem.fromCubemap(cubeRT.texture);
+      if(envRT) envRT.dispose();
+      envRT=nextRT;
+      cachedNight=lighting.skyNight.value;
+      cachedTwilight=lighting.skyTwilight.value;
+      cachedWeather=lighting.skyWeather.value;
+      cachedSun.copy(lighting.skySun.value);
+    }finally{
+      uniforms.skyTier.value=prevSkyTier;
+      renderer.toneMapping=prevToneMapping;
+      renderer.shadowMap.autoUpdate=prevShadowAuto;
+      renderer.shadowMap.enabled=prevShadowEnabled;
+      renderer.autoClear=prevAutoClear;
+      renderer.setRenderTarget(prevTarget);
+    }
+    return envRT?.texture ?? null;
+  }
+
+  function dispose(){
+    if(disposed) return;
+    disposed=true;
+    envRT?.dispose(); envRT=null;
+    cubeRT?.dispose(); cubeRT=null;
+    pmrem?.dispose(); pmrem=null;
+    uniforms.clouds.value?.dispose?.();
+    uniforms.clouds.value=null;
+    domeGeo.dispose();
+    material.dispose();
+  }
+
   return {
     lighting,
     update(enabled,quality,frame,t,lite=false){
       dome.visible=enabled;
       if(!enabled)return;
       if(!uniforms.clouds.value)uniforms.clouds.value=cloudNoise(T);
-      uniforms.skyTier.value=lite?0:quality==='high'?2:1;
+      uniforms.skyTier.value=lite?0:quality==='ultra'?3:quality==='high'?2:1;
       uniforms.windTime.value=t;
       lighting.skySun.value.copy(frame.sunDirection);
       lighting.skySunTint.value.copy(frame.sunColor);
       lighting.skyWeather.value=frame.cloudiness;
       lighting.skyTwilight.value=frame.twilight;
       lighting.skyNight.value=frame.night;
-    }
+    },
+    getEnvTexture,
+    dispose
   };
 }

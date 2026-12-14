@@ -294,12 +294,12 @@ export function createFpvViewmodel(T, specialFactory) {
   overlayCamera.position.set(0, 0, 0);
   overlayCamera.lookAt(0, 0, -1);
 
-  // Synced FPV lighting
-  const hemiLight = new T.HemisphereLight(0x88c8f7, 0x6b4532, 0.72);
-  const dirLight = new T.DirectionalLight(0xffe8c2, 1.85);
+  // Synced FPV lighting (balanced for AgXToneMapping at exposure 1.06)
+  const hemiLight = new T.HemisphereLight(0x88c8f7, 0x6b4532, 0.78);
+  const dirLight = new T.DirectionalLight(0xffe8c2, 1.92);
   dirLight.position.set(1.4, 2.2, 1.6);
   dirLight.castShadow = false;
-  const fillLight = new T.DirectionalLight(0x7ca8db, 0.45);
+  const fillLight = new T.DirectionalLight(0x7ca8db, 0.52);
   fillLight.position.set(-1.6, 0.4, 1.2);
   fillLight.castShadow = false;
 
@@ -693,14 +693,17 @@ export function createFpvViewmodel(T, specialFactory) {
     overlayCamera.updateProjectionMatrix();
   }
 
-  function syncLighting(skyFrame, sunDir) {
+  function syncLighting(skyFrame, sunDir, envTexture = null, envIntensity = 0) {
     const night = clamp(skyFrame?.night ?? 0, 0, 1);
     const twilight = clamp(skyFrame?.twilight ?? 0, 0, 1);
     const cloudy = clamp(skyFrame?.cloudiness ?? 0, 0, 1);
 
+    overlayScene.environment = envTexture || null;
+    overlayScene.environmentIntensity = envTexture ? clamp(envIntensity * 0.88, 0.24, 0.65) : 0;
+
     hemiLight.color.setHex(0x88c8f7).lerp(tmpColor.setHex(0x284072), night);
     hemiLight.groundColor.setHex(0x6b4532).lerp(tmpColor.setHex(0x161d2e), night);
-    hemiLight.intensity = (0.72 + cloudy * 0.14) * (1 - night * 0.42);
+    hemiLight.intensity = (0.78 + cloudy * 0.14) * (1 - night * 0.36);
 
     if (sunDir && typeof sunDir.x === 'number') {
       tmpSunDir.set(sunDir.x, sunDir.y, sunDir.z);
@@ -718,17 +721,17 @@ export function createFpvViewmodel(T, specialFactory) {
 
     if (night > 0.72) {
       dirLight.color.setHex(0x7ca2e8);
-      dirLight.intensity = 0.72 * (1 - cloudy * 0.25);
+      dirLight.intensity = 0.76 * (1 - cloudy * 0.25);
     } else {
       if (skyFrame?.sunColor) {
         dirLight.color.copy(skyFrame.sunColor);
       } else {
         dirLight.color.setHex(0xffe8c2).lerp(tmpColor.setHex(0xff9b54), twilight * 0.8);
       }
-      dirLight.intensity = (1.85 - night * 1.15) * (1 - cloudy * 0.35);
+      dirLight.intensity = (1.92 - night * 1.15) * (1 - cloudy * 0.32);
     }
 
-    fillLight.intensity = 0.48 - night * 0.18;
+    fillLight.intensity = 0.52 - night * 0.16;
   }
 
   function addLookDelta(dx, dy) {

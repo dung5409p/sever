@@ -96,6 +96,12 @@ export function createRealWater(T,renderer,scene,sky){
   const viewport=new T.Vector2();
   const canUseHDR=renderer.extensions.has('EXT_color_buffer_float');
   let mode='', weather='', rain=0;
+
+  // Shared planar rain puddle reflection state (y = 0.03)
+  let puddleTarget=null, puddleLast=-Infinity, puddleTier='', puddleExclude=null;
+  const puddleVP=new T.Matrix4();
+  const puddleResult={map:null, viewProjection:puddleVP, active:false};
+
   function add(mesh,pond){
     const uniforms={...sky,mirrorViewProjection:{value:new T.Matrix4()},mirrorMap:{value:null},hasMirror:{value:0},
       waterCenter:{value:new T.Vector3()},waterTime:{value:0},waterRain:{value:0},isPond:{value:pond?1:0},
@@ -104,15 +110,12 @@ export function createRealWater(T,renderer,scene,sky){
     surfaces.push({mesh,pond,original:mesh.material,material,uniforms,target:null,last:-Infinity});
   }
 
-  function reflect(surface,camera,t,tier){
-    const {mesh,uniforms}=surface;
-    const center=uniforms.waterCenter.value;
+  function renderPlanarMirror(camera,height,limit,targetHolder,vpOut,excludeFn){
     const mirror=mirrorCamera[camera.isOrthographicCamera?'ortho':'perspective'];
     mirror.copy(camera,false);
     mirror.name='CampusReflectionCamera';
     camera.getWorldDirection(look);
     up.setFromMatrixColumn(camera.matrixWorld,1).normalize();
-    const height=center.y;
     mirror.position.copy(camera.position);
     mirror.position.y=2*height-mirror.position.y;
     look.y=-look.y;up.y=-up.y;
@@ -126,7 +129,7 @@ export function createRealWater(T,renderer,scene,sky){
     clip.set(plane.normal.x,plane.normal.y,plane.normal.z,plane.constant);
     corner.set(Math.sign(clip.x),Math.sign(clip.y),1,1).applyMatrix4(mirror.projectionMatrixInverse);
     const denominator=clip.dot(corner);
-    if(denominator<.001)return;
+    if(denominator<.001)return false;
     clip.multiplyScalar(2/denominator);
     const projection=mirror.projectionMatrix.elements;
     projection[2]=clip.x-projection[3];
@@ -136,35 +139,102 @@ export function createRealWater(T,renderer,scene,sky){
     mirror.projectionMatrixInverse.copy(mirror.projectionMatrix).invert();
 
     renderer.getDrawingBufferSize(viewport);
-    const limit=tier==='high'?640:360;
     const scale=Math.min(limit/Math.max(viewport.x,viewport.y),1);
     const width=Math.max(64,Math.round(viewport.x*scale)),heightPx=Math.max(64,Math.round(viewport.y*scale));
-    if(!surface.target)surface.target=new T.WebGLRenderTarget(width,heightPx,{
-      type:canUseHDR?T.HalfFloatType:T.UnsignedByteType,generateMipmaps:false,depthBuffer:true
+    if(!targetHolder.target)targetHolder.target=new T.WebGLRenderTarget(width,heightPx,{
+      type:canUseHDR?T.HalfFloatType:T.UnsignedByteType,generateMipmaps:false,depthBuffer:true,
+      minFilter:T.LinearFilter,magFilter:T.LinearFilter
     });
-    else surface.target.setSize(width,heightPx);
+    else targetHolder.target.setSize(width,heightPx);
+
     const previous=renderer.getRenderTarget();
     const shadows=renderer.shadowMap.autoUpdate;
-    // No water is visible in reflection passes, including the other basin.
     const visibility=surfaces.map(w=>w.mesh.visible);
+    const activeExclude=typeof excludeFn==='function'?excludeFn:puddleExclude;
+    let restoreExclude=null;
     try{
       for(const w of surfaces)w.mesh.visible=false;
+      if(activeExclude) restoreExclude=activeExclude(true);
       renderer.shadowMap.autoUpdate=false;
-      renderer.setRenderTarget(surface.target);
+      renderer.setRenderTarget(targetHolder.target);
       renderer.render(scene,mirror);
     }finally{
+      if(typeof restoreExclude==='function') restoreExclude();
+      else if(activeExclude) activeExclude(false);
       renderer.setRenderTarget(previous);
       renderer.shadowMap.autoUpdate=shadows;
       surfaces.forEach((w,i)=>{w.mesh.visible=visibility[i];});
     }
-    uniforms.mirrorViewProjection.value.multiplyMatrices(mirror.projectionMatrix,mirror.matrixWorldInverse);
+    vpOut.multiplyMatrices(mirror.projectionMatrix,mirror.matrixWorldInverse);
+    return true;
+  }
+
+  function reflect(surface,camera,t,tier){
+    const {uniforms}=surface;
+    const limit=tier==='ultra'?896:tier==='high'?640:360;
+    if(!renderPlanarMirror(camera,uniforms.waterCenter.value.y,limit,surface,uniforms.mirrorViewProjection.value,null))return;
     uniforms.mirrorMap.value=surface.target.texture;
     uniforms.hasMirror.value=1;
     surface.last=t;
   }
 
+  const puddleTargetHolder={
+    get target(){return puddleTarget;},
+    set target(v){puddleTarget=v;}
+  };
+
+  function updatePuddleMirror(enabled,tier,rainAmt,camera,t,excludeFn=null){
+    if(!enabled || rainAmt<=.05 || tier==='low' || !camera || camera.position.y<=.05){
+      if((!enabled || tier==='low' || rainAmt<=.02) && puddleTarget){
+        puddleTarget.dispose();
+        puddleTarget=null;
+        puddleLast=-Infinity;
+      }
+      puddleResult.map=null;
+      puddleResult.viewProjection=puddleVP;
+      puddleResult.active=false;
+      return puddleResult;
+    }
+
+    const limit=tier==='ultra'?512:tier==='high'?384:256;
+    const needRefresh=!puddleTarget || puddleTier!==tier || (t-puddleLast)>=.066;
+    if(needRefresh){
+      const ok=renderPlanarMirror(camera,0.03,limit,puddleTargetHolder,puddleVP,excludeFn);
+      if(ok){
+        puddleLast=t;
+        puddleTier=tier;
+      }else if(!puddleTarget){
+        puddleResult.map=null;
+        puddleResult.viewProjection=puddleVP;
+        puddleResult.active=false;
+        return puddleResult;
+      }
+    }
+    puddleResult.map=puddleTarget?puddleTarget.texture:null;
+    puddleResult.viewProjection=puddleVP;
+    puddleResult.active=Boolean(puddleTarget);
+    return puddleResult;
+  }
+
+  function setPuddleExclude(fn){
+    puddleExclude=typeof fn==='function'?fn:null;
+  }
+
+  function dispose(){
+    for(const w of surfaces){
+      w.target?.dispose();
+      w.target=null;
+      w.material?.dispose();
+    }
+    puddleTarget?.dispose();
+    puddleTarget=null;
+  }
+
   return {
     add,
+    setPuddleExclude,
+    updatePuddleMirror,
+    dispose,
     update(enabled,tier,weatherMode,camera,t,dt,lite=false){
       const next=enabled?(lite?'lite':tier):'off';
       const changed=next!==mode || weatherMode!==weather;
@@ -183,6 +253,7 @@ export function createRealWater(T,renderer,scene,sky){
       worldProjection.multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse);
       frustum.setFromProjectionMatrix(worldProjection);
       camera.getWorldDirection(eyeDir).negate();
+      const interval=tier==='ultra'?.055:tier==='high'?.085:.19;
       let selected=null;
       for(const w of surfaces){
         const {mesh,uniforms}=w;
@@ -193,7 +264,7 @@ export function createRealWater(T,renderer,scene,sky){
         uniforms.waterFogDensity.value=scene.fog.density;
         if(changed)w.last=-Infinity;
         if(!lite && camera.position.y>uniforms.waterCenter.value.y &&
-           frustum.intersectsObject(mesh) && (t-w.last)>(tier==='high'?.085:.19) &&
+           frustum.intersectsObject(mesh) && (t-w.last)>interval &&
            (!selected || w.last<selected.last))selected=w;
       }
       if(selected)reflect(selected,camera,t,tier);

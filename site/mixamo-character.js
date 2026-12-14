@@ -545,10 +545,16 @@ function findBestAvailableAction(actions, desired){
  * Loads `/assets/mixamo/manifest.json` lazily and falls back cleanly when
  * no Mixamo assets are present yet.
  */
-export function createMixamoCharacterSystem(T){
+export function createMixamoCharacterSystem(T, giConfig = null){
   const loader = new FBXLoader();
   const scratchBaseColor = new T.Color();
   const scratchTintColor = new T.Color();
+  const activeInstances = new Set();
+  const giState = {
+    giVolume: giConfig?.giVolume || null,
+    nightUniform: giConfig?.nightUniform || null,
+    strengthUniform: giConfig?.strengthUniform || null
+  };
   let manifest = {available: false, characters: {}, animations: {}};
   let initialized = false;
   let initPromise = null;
@@ -681,6 +687,34 @@ export function createMixamoCharacterSystem(T){
     return Boolean(manifest.available && Object.keys(manifest.characters || {}).length > 0);
   }
 
+  function applyGIToRoot(root){
+    const gi = giState.giVolume;
+    if(!gi?.applyToMaterial || !root) return;
+    const seen = new Set();
+    root.traverse(obj => {
+      if(!obj.isMesh) return;
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for(const mat of mats){
+        if(!mat || seen.has(mat)) continue;
+        seen.add(mat);
+        gi.applyToMaterial(mat, {
+          nightUniform: giState.nightUniform,
+          strengthUniform: giState.strengthUniform,
+          isCharacter: true
+        });
+      }
+    });
+  }
+
+  function setGIVolume(giVolume, { nightUniform, strengthUniform } = {}){
+    giState.giVolume = giVolume || null;
+    if(nightUniform !== undefined) giState.nightUniform = nightUniform;
+    if(strengthUniform !== undefined) giState.strengthUniform = strengthUniform;
+    for(const inst of activeInstances){
+      if(inst.root) applyGIToRoot(inst.root);
+    }
+  }
+
   function populateInstance(inst, baseModel, clips){
     if(inst.disposed || !baseModel) return;
     const root = cloneSkinned(baseModel);
@@ -691,6 +725,7 @@ export function createMixamoCharacterSystem(T){
     inst.bones = bones;
     inst.accessories = buildBoneMountedAccessories(T, root, bones, inst.gender);
     inst.root = root;
+    applyGIToRoot(root);
 
     const targetHips = findMainHipsBone(root);
     const targetHipsY = targetHips ? Math.abs(targetHips.position.y) : 0;
@@ -769,6 +804,7 @@ export function createMixamoCharacterSystem(T){
       whenReady: null
     };
     inst.group.name = `mixamo-player-${gender || 'none'}`;
+    activeInstances.add(inst);
 
     const cachedModel = gender ? characterCache.get(gender) : null;
     const animKeys = Object.keys(manifest.animations || {});
@@ -962,6 +998,7 @@ export function createMixamoCharacterSystem(T){
 
   function disposeInstance(inst){
     if(!inst || inst.disposed) return;
+    activeInstances.delete(inst);
     inst.disposed = true;
     if(inst.mixer){
       inst.mixer.stopAllAction();
@@ -998,5 +1035,5 @@ export function createMixamoCharacterSystem(T){
     };
   }
 
-  return {init, isAvailable, createInstance, updateAvatarStyle, updateInstance, disposeInstance, getStatus};
+  return {init, isAvailable, createInstance, updateAvatarStyle, updateInstance, disposeInstance, getStatus, setGIVolume};
 }

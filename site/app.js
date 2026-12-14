@@ -388,8 +388,8 @@ const studentSetup=setupStudent({get, api, onSession(session){
 }});
 
 // Nút đổi chất lượng đồ họa (Cao / Vừa / Nhẹ cho điện thoại)
-const qualityLabels={high:'Đồ họa: Cao',medium:'Đồ họa: Vừa',low:'Đồ họa: Nhẹ'};
-const qualityOrder = ['high', 'medium', 'low'];
+const qualityLabels={ultra:'Đồ họa: Ultra (AAA)',high:'Đồ họa: Cao',medium:'Đồ họa: Vừa',low:'Đồ họa: Nhẹ'};
+const qualityOrder = ['ultra', 'high', 'medium', 'low'];
 const splatLabels={hybrid:'3DGS: Kết hợp',splat:'3DGS: Chỉ 3DGS',off:'3DGS: Tắt'};
 const splatOrder=['hybrid','splat','off'];
 function syncAudioBtn(){
@@ -436,7 +436,7 @@ function syncQualityBtn(){
   syncShaderBtn();
   syncAudioBtn();
   syncSplatBtn();
-  const q = scene?.getQuality() ?? 'high';
+  const q = scene?.getQuality() ?? 'ultra';
   get('quality').textContent = qualityLabels[q];
 }
 get('quality').addEventListener('click', ()=>{

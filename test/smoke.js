@@ -327,6 +327,9 @@ try{
   assert.equal((await fetch(BASE + '/fpv-viewmodel.js')).status, 200);
   assert.equal((await fetch(BASE + '/item-combat.js')).status, 200);
   assert.equal((await fetch(BASE + '/hp-system.js')).status, 200);
+  assert.equal((await fetch(BASE + '/gi-volume.js')).status, 200);
+  assert.equal((await fetch(BASE + '/foliage-aaa.js')).status, 200);
+  assert.equal((await fetch(BASE + '/mixamo-retarget.js')).status, 200);
   assert.equal((await fetch(BASE + '/mock-server.cjs')).status, 404);
 
   const manifestPath = path.join(ROOT, 'site', 'assets', 'models', 'manifest.json');
