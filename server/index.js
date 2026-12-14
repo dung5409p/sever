@@ -370,6 +370,34 @@ api('POST', 'emote', 'player', ({player:p, body}) => {
   return {ok:true};
 });
 
+const ACTION_FX_KINDS = new Set(['ak_shot', 'tank_fire', 'lighter_flick', 'lambo_horn', 'lambo_nitro']);
+function cleanFxVec3(v, label){
+  if(v === undefined || v === null) return null;
+  let x, y, z;
+  if(Array.isArray(v)){
+    if(v.length !== 3) fail(400, `${label} không hợp lệ.`);
+    [x, y, z] = v.map(Number);
+  }else if(typeof v === 'object'){
+    x = Number(v.x); y = Number(v.y); z = Number(v.z);
+  }else{
+    fail(400, `${label} không hợp lệ.`);
+  }
+  if(!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z) || Math.abs(x) > 500 || Math.abs(y) > 200 || Math.abs(z) > 500){
+    fail(400, `${label} có tọa độ không hợp lệ.`);
+  }
+  return [Math.round(x * 1000) / 1000, Math.round(y * 1000) / 1000, Math.round(z * 1000) / 1000];
+}
+api('POST', 'action-fx', 'player', ({player:p, body}) => {
+  const kind = String(body.kind ?? '');
+  if(!ACTION_FX_KINDS.has(kind)) fail(400, 'Loại hiệu ứng không hợp lệ.');
+  const origin = cleanFxVec3(body.origin, 'origin');
+  const dir = cleanFxVec3(body.dir, 'dir');
+  const pos = cleanFxVec3(body.pos, 'pos');
+  throttle('fx:' + p.id, 70);
+  broadcast('fx', {id:p.id, kind, origin, dir, pos, serverTime:Date.now()});
+  return {ok:true};
+});
+
 api('POST', 'post', 'player', ({user, player:p, body}) => {
   if(user.muted_until > Date.now()){
     const minutes = Math.ceil((user.muted_until - Date.now()) / 60000);
@@ -660,7 +688,7 @@ const MIME = {
   '.json':'application/json; charset=utf-8', '.svg':'image/svg+xml', '.png':'image/png', '.webp':'image/webp',
   '.jpg':'image/jpeg', '.ico':'image/x-icon', '.txt':'text/plain; charset=utf-8', '.webmanifest':'application/manifest+json',
   '.splat':'application/octet-stream', '.ksplat':'application/octet-stream', '.spz':'application/octet-stream',
-  '.glb':'model/gltf-binary', '.fbx':'application/octet-stream', '.wasm':'application/wasm', '.hdr':'image/vnd.radiance'
+  '.glb':'model/gltf-binary', '.gltf':'model/gltf+json', '.bin':'application/octet-stream', '.fbx':'application/octet-stream', '.wasm':'application/wasm', '.hdr':'image/vnd.radiance'
 };
 const HIDDEN = new Set(['mock-server.cjs', 'server.js', 'package.json', 'README.md']);
 const ALIAS = {'/':'index.html', '/admin':'admin.html', '/privacy':'privacy'};

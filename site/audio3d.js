@@ -535,11 +535,194 @@ export function createCampusAudio() {
     src.start(now, Math.random() * 1.0, dur + 0.1);
   }
 
+  function playNoiseBurst({ buf, filterType, freqStart, freqEnd, Q = 1.0, attack = 0.003, dur = 0.1, gain = 0.1, startOffset = 0 }) {
+    const t0 = ctx.currentTime + startOffset;
+    const out = ctx._campusOut;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const flt = ctx.createBiquadFilter();
+    flt.type = filterType;
+    flt.frequency.setValueAtTime(freqStart, t0);
+    if (freqEnd !== undefined && freqEnd !== freqStart) {
+      flt.frequency.exponentialRampToValueAtTime(Math.max(25, freqEnd), t0 + dur);
+    }
+    flt.Q.value = Q;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(gain, t0 + attack);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    src.connect(flt).connect(g).connect(out);
+    src.start(t0, Math.random() * Math.max(0.2, buf.duration - dur - 0.1), dur + 0.03);
+  }
+
+  function playTone({ type = 'sine', freqStart, freqEnd, attack = 0.003, dur = 0.1, gain = 0.1, startOffset = 0, dest = null }) {
+    const t0 = ctx.currentTime + startOffset;
+    const out = dest || ctx._campusOut;
+    const osc = ctx.createOscillator();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freqStart, t0);
+    if (freqEnd !== undefined && freqEnd !== freqStart) {
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), t0 + dur);
+    }
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(gain, t0 + attack);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(g).connect(out);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.015);
+  }
+
+  const SOUND_PRESETS = {
+    ak_shot() {
+      // Sharp supersonic crack + punchy body thump + brief courtyard echo tail
+      playNoiseBurst({ buf: whiteBuf, filterType: 'highpass', freqStart: 1350, freqEnd: 650, Q: 0.7, attack: 0.0015, dur: 0.065, gain: 0.24 });
+      playTone({ type: 'sawtooth', freqStart: 1450, freqEnd: 240, attack: 0.001, dur: 0.032, gain: 0.11 });
+      playTone({ type: 'triangle', freqStart: 175, freqEnd: 46, attack: 0.002, dur: 0.09, gain: 0.23 });
+      playNoiseBurst({ buf: pinkBuf, filterType: 'bandpass', freqStart: 780, freqEnd: 380, Q: 0.9, attack: 0.012, dur: 0.22, gain: 0.075, startOffset: 0.04 });
+    },
+    ak_reload() {
+      // Metallic magazine release -> insert clunk -> two-stage bolt rack
+      playNoiseBurst({ buf: whiteBuf, filterType: 'bandpass', freqStart: 2700, freqEnd: 1900, Q: 2.2, attack: 0.002, dur: 0.04, gain: 0.085 });
+      playTone({ type: 'triangle', freqStart: 1850, freqEnd: 1120, attack: 0.002, dur: 0.042, gain: 0.05 });
+      playTone({ type: 'triangle', freqStart: 195, freqEnd: 88, attack: 0.003, dur: 0.065, gain: 0.11, startOffset: 0.36 });
+      playNoiseBurst({ buf: whiteBuf, filterType: 'bandpass', freqStart: 1850, freqEnd: 1200, Q: 1.8, attack: 0.002, dur: 0.048, gain: 0.09, startOffset: 0.36 });
+      playNoiseBurst({ buf: whiteBuf, filterType: 'bandpass', freqStart: 3100, freqEnd: 2400, Q: 2.6, attack: 0.003, dur: 0.055, gain: 0.095, startOffset: 0.78 });
+      playTone({ type: 'triangle', freqStart: 2400, freqEnd: 1450, attack: 0.002, dur: 0.045, gain: 0.06, startOffset: 0.93 });
+      playNoiseBurst({ buf: whiteBuf, filterType: 'bandpass', freqStart: 2650, freqEnd: 1800, Q: 2.2, attack: 0.002, dur: 0.045, gain: 0.09, startOffset: 0.93 });
+    },
+    ak_empty() {
+      // Crisp dry-fire firing-pin click
+      playTone({ type: 'triangle', freqStart: 2750, freqEnd: 860, attack: 0.001, dur: 0.022, gain: 0.085 });
+      playNoiseBurst({ buf: whiteBuf, filterType: 'highpass', freqStart: 3000, freqEnd: 2200, Q: 1.0, attack: 0.001, dur: 0.02, gain: 0.06 });
+    },
+    tank_fire() {
+      // Deep cannon thump + muzzle blast + metallic breech ring
+      playTone({ type: 'sine', freqStart: 112, freqEnd: 28, attack: 0.004, dur: 0.38, gain: 0.34 });
+      playNoiseBurst({ buf: brownBuf, filterType: 'lowpass', freqStart: 460, freqEnd: 110, Q: 0.8, attack: 0.006, dur: 0.44, gain: 0.28 });
+      playNoiseBurst({ buf: pinkBuf, filterType: 'bandpass', freqStart: 950, freqEnd: 320, Q: 0.9, attack: 0.004, dur: 0.22, gain: 0.14 });
+      playTone({ type: 'triangle', freqStart: 560, freqEnd: 260, attack: 0.003, dur: 0.13, gain: 0.11, startOffset: 0.028 });
+      playTone({ type: 'sine', freqStart: 1480, freqEnd: 1320, attack: 0.002, dur: 0.16, gain: 0.045, startOffset: 0.04 });
+    },
+    tank_boom() {
+      // Heavy explosion rumble + debris crackle
+      playTone({ type: 'sine', freqStart: 88, freqEnd: 22, attack: 0.005, dur: 0.62, gain: 0.36 });
+      playNoiseBurst({ buf: brownBuf, filterType: 'lowpass', freqStart: 340, freqEnd: 75, Q: 0.7, attack: 0.008, dur: 0.88, gain: 0.34 });
+      playNoiseBurst({ buf: pinkBuf, filterType: 'bandpass', freqStart: 1450, freqEnd: 420, Q: 0.85, attack: 0.005, dur: 0.38, gain: 0.18 });
+      playNoiseBurst({ buf: whiteBuf, filterType: 'bandpass', freqStart: 2800, freqEnd: 1400, Q: 2.0, attack: 0.002, dur: 0.045, gain: 0.09, startOffset: 0.09 });
+      playNoiseBurst({ buf: whiteBuf, filterType: 'bandpass', freqStart: 2400, freqEnd: 1100, Q: 2.0, attack: 0.002, dur: 0.05, gain: 0.075, startOffset: 0.19 });
+      playNoiseBurst({ buf: whiteBuf, filterType: 'bandpass', freqStart: 2100, freqEnd: 950, Q: 1.8, attack: 0.002, dur: 0.055, gain: 0.06, startOffset: 0.31 });
+    },
+    lighter_flick() {
+      // Metallic Zippo clink + flint wheel scrape + ignite whoosh
+      playTone({ type: 'sine', freqStart: 2640, freqEnd: 2580, attack: 0.001, dur: 0.06, gain: 0.065 });
+      playTone({ type: 'sine', freqStart: 4380, freqEnd: 4240, attack: 0.001, dur: 0.045, gain: 0.038 });
+      playNoiseBurst({ buf: whiteBuf, filterType: 'bandpass', freqStart: 3900, freqEnd: 3100, Q: 2.2, attack: 0.003, dur: 0.055, gain: 0.085, startOffset: 0.042 });
+      playNoiseBurst({ buf: pinkBuf, filterType: 'bandpass', freqStart: 920, freqEnd: 410, Q: 1.1, attack: 0.012, dur: 0.14, gain: 0.08, startOffset: 0.085 });
+    },
+    lambo_horn() {
+      // Dual-tone Italian supercar horn (~415Hz / 523Hz)
+      const now = ctx.currentTime;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(2200, now);
+      lp.Q.value = 1.2;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.11, now + 0.012);
+      g.gain.setValueAtTime(0.105, now + 0.18);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.26);
+      lp.connect(g).connect(ctx._campusOut);
+      for (const freq of [415.3, 523.25]) {
+        const osc = ctx.createOscillator();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(freq, now);
+        osc.connect(lp);
+        osc.start(now);
+        osc.stop(now + 0.28);
+      }
+    },
+    lambo_nitro() {
+      // Turbo spool whistle + aggressive V12 surge + exhaust crackle
+      playNoiseBurst({ buf: whiteBuf, filterType: 'bandpass', freqStart: 950, freqEnd: 3400, Q: 4.0, attack: 0.025, dur: 0.36, gain: 0.095 });
+      playTone({ type: 'sine', freqStart: 880, freqEnd: 2900, attack: 0.03, dur: 0.34, gain: 0.04 });
+      const now = ctx.currentTime;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(520, now);
+      lp.frequency.exponentialRampToValueAtTime(1950, now + 0.24);
+      lp.frequency.exponentialRampToValueAtTime(760, now + 0.56);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.12, now + 0.05);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.58);
+      lp.connect(g).connect(ctx._campusOut);
+      for (const [f0, f1, f2] of [[104, 275, 140], [208, 550, 280]]) {
+        const osc = ctx.createOscillator();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(f0, now);
+        osc.frequency.exponentialRampToValueAtTime(f1, now + 0.22);
+        osc.frequency.exponentialRampToValueAtTime(f2, now + 0.56);
+        osc.connect(lp);
+        osc.start(now);
+        osc.stop(now + 0.60);
+      }
+      playNoiseBurst({ buf: pinkBuf, filterType: 'bandpass', freqStart: 1200, freqEnd: 500, Q: 1.5, attack: 0.002, dur: 0.042, gain: 0.11, startOffset: 0.26 });
+      playNoiseBurst({ buf: pinkBuf, filterType: 'bandpass', freqStart: 1450, freqEnd: 580, Q: 1.6, attack: 0.002, dur: 0.038, gain: 0.09, startOffset: 0.34 });
+      playNoiseBurst({ buf: pinkBuf, filterType: 'bandpass', freqStart: 1050, freqEnd: 460, Q: 1.5, attack: 0.002, dur: 0.045, gain: 0.08, startOffset: 0.43 });
+    },
+    lambo_drift() {
+      // Bandpass tire screech pulse
+      const now = ctx.currentTime;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1320, now);
+      bp.frequency.linearRampToValueAtTime(1620, now + 0.09);
+      bp.frequency.linearRampToValueAtTime(1240, now + 0.22);
+      bp.Q.value = 4.2;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.08, now + 0.018);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.23);
+      bp.connect(g).connect(ctx._campusOut);
+      for (const f of [985, 1042]) {
+        const osc = ctx.createOscillator();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(f, now);
+        osc.connect(bp);
+        osc.start(now);
+        osc.stop(now + 0.24);
+      }
+      playNoiseBurst({ buf: pinkBuf, filterType: 'bandpass', freqStart: 1420, freqEnd: 1180, Q: 3.5, attack: 0.015, dur: 0.21, gain: 0.065 });
+    },
+    swing() {
+      // Quick hand air whoosh
+      playNoiseBurst({ buf: pinkBuf, filterType: 'bandpass', freqStart: 420, freqEnd: 1380, Q: 1.25, attack: 0.012, dur: 0.135, gain: 0.10 });
+    },
+    eat() {
+      // Crisp bite / sip double crunch
+      playNoiseBurst({ buf: whiteBuf, filterType: 'bandpass', freqStart: 1850, freqEnd: 1100, Q: 1.4, attack: 0.003, dur: 0.048, gain: 0.09 });
+      playTone({ type: 'sine', freqStart: 230, freqEnd: 125, attack: 0.003, dur: 0.036, gain: 0.055 });
+      playNoiseBurst({ buf: whiteBuf, filterType: 'bandpass', freqStart: 2050, freqEnd: 1250, Q: 1.5, attack: 0.003, dur: 0.045, gain: 0.08, startOffset: 0.115 });
+      playTone({ type: 'sine', freqStart: 255, freqEnd: 140, attack: 0.003, dur: 0.034, gain: 0.048, startOffset: 0.115 });
+    },
+    hitmarker() {
+      // Subtle crisp tick
+      playTone({ type: 'sine', freqStart: 2450, freqEnd: 1850, attack: 0.001, dur: 0.028, gain: 0.075 });
+      playNoiseBurst({ buf: whiteBuf, filterType: 'bandpass', freqStart: 3800, freqEnd: 3200, Q: 2.8, attack: 0.001, dur: 0.02, gain: 0.055 });
+    }
+  };
+
   function trigger(eventName) {
     if (!eventName || !isReady()) return;
     const now = ctx.currentTime;
     const out = ctx._campusOut;
     const name = String(eventName).toLowerCase();
+
+    if (Object.hasOwn(SOUND_PRESETS, name)) {
+      SOUND_PRESETS[name]();
+      return;
+    }
 
     if (name === 'wheelie') {
       playWheelieWhoosh();

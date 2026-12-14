@@ -25,6 +25,11 @@ const enrolledCourts=new Set();
 let toastTimer, lastTime = performance.now(), lastMove = 0, shownHint = '', shownArea = '';
 let first=false,seatReturn=null,ridingBike=false,wheelieUntil=0;
 let activeVehicle=null,activeHeld=null,lamboColor='yellow';
+let lighterLit=true,lamboHeadlights=null,isNitroActive=false,pointerLocked=false;
+let akAmmo=30,akReloadUntil=0,akLastShotAt=0,akAutoFireHeld=false,akHoldEmptyPlayed=false;
+let adsToggled=false,adsHeld=false,rmbDownAt=0,hitmarkerTimer=0,lastRemoteFxAt=0;
+let tankFireCooldownUntil=0,lastNitroFxAt=0,lastNitroSoundAt=0,lastDriftFxAt=0,lastDriftSoundAt=0;
+let steerSmoothed=0,shownItemHud='',shownTouchUse='';
 let speedScale=1,flyMode=false;
 let lastDraw=0,nextDraw=0,lastClock=0;
 let sampleAt=0,draws=0,stableSamples=0,sampleRate=0,lastHud=-Infinity;
@@ -179,6 +184,10 @@ function openLiveMotion(){
     const {game,state}=JSON.parse(event.data);
     if(game===watchedCourt)receiveMatch(game,state,null);
   });
+  liveMotion.addEventListener('fx',event=>{
+    const fx=JSON.parse(event.data);
+    if(fx && fx.id!==me?.id)scene?.playRemoteFx(fx);
+  });
   liveMotion.onerror=()=>{
     liveReady=false;
     void pollMotion();
@@ -259,9 +268,11 @@ const studentSetup=setupStudent({get, api, onSession(session){
   if(!player){ if(me) me.avatar = avatar; return; }
   const floor=Number(/^f([0-3])_/.exec(player.map??'')?.[1]??0);
   activeVehicle=null;activeHeld=null;lamboColor=player.lamboColor||'yellow';ridingBike=false;
+  lighterLit=true;lamboHeadlights=null;isNitroActive=false;akAmmo=30;akReloadUntil=0;akAutoFireHeld=false;adsToggled=adsHeld=false;
   me=Object.assign(player,{
     y:player.y??floor*FLOOR_H,vx:0,vy:0,vz:0,speed:0,facing:0,
-    bike:false,vehicle:null,held:null,lamboColor,turretYaw:0
+    bike:false,vehicle:null,held:null,lamboColor,turretYaw:0,
+    lighterLit:true,nitro:false,headlights:null,steerInput:0,selectedFood:null
   });
   syncEquippedOnMe();
   lastSent='';
@@ -401,20 +412,117 @@ const SPECIAL_META = {
 };
 const LAMBO_COLOR_NAMES = {yellow:'Vàng', red:'Đỏ', green:'Xanh lá', black:'Đen', white:'Trắng'};
 
+function sendActionFx(kind, payload = {}, force = false){
+  if(!me) return;
+  const now = performance.now();
+  if(!force && now - lastRemoteFxAt < 80) return;
+  lastRemoteFxAt = now;
+  api('action-fx', { kind, ...payload }).catch(()=>{});
+}
+
+function getSelectedFoodKind(){
+  if(!me?.wallet || activeHeld || activeVehicle || selected > 2) return null;
+  return (me.wallet[items[selected]] ?? 0) > 0 ? items[selected] : null;
+}
+
+function updateItemHud(){
+  const xhair = get('fpv-crosshair');
+  const lockBtn = get('fpv-lock-btn');
+  const itemHud = get('item-hud');
+  const touchUse = get('touch-use');
+  const modal = Boolean(document.querySelector('dialog[open]'));
+  const now = performance.now();
+  const foodKind = getSelectedFoodKind();
+  if(me) me.selectedFood = foodKind;
+
+  if(xhair){
+    const showXhair = Boolean(first && me && !modal);
+    xhair.hidden = !showXhair;
+    xhair.classList.toggle('ads', Boolean(showXhair && activeHeld === 'ak47' && (adsToggled || adsHeld)));
+  }
+  if(lockBtn){
+    const coarse = matchMedia('(pointer: coarse)').matches;
+    lockBtn.hidden = !(first && me && !modal && !coarse);
+    lockBtn.setAttribute('aria-pressed', String(pointerLocked));
+    lockBtn.textContent = pointerLocked ? 'Đang khóa chuột [P / ESC]' : 'Khóa chuột [P]';
+  }
+
+  let hudText = '';
+  let useLabel = '';
+  if(me && !modal){
+    if(activeVehicle === 'lambo'){
+      hudText = 'Lamborghini · Shift Nitro · Space Drift · Click/H Còi · F Đèn';
+      useLabel = 'Còi xe';
+    } else if(activeVehicle === 'tank'){
+      hudText = 'Xe tăng · Click/Space Khai hỏa · Rê chuột xoay tháp pháo';
+      useLabel = 'Khai hỏa';
+    } else if(activeHeld === 'ak47'){
+      hudText = akReloadUntil > now
+        ? 'AK-47 · Đang nạp đạn…'
+        : `AK-47 · ${akAmmo}/∞ · Chuột trái bắn · Chuột phải ngắm · R nạp đạn`;
+      useLabel = 'Bắn';
+    } else if(activeHeld === 'lighter'){
+      hudText = `Bật lửa Zippo · ${lighterLit ? 'BẬT' : 'TẮT'} · Click bật/tắt · F tóe lửa`;
+      useLabel = lighterLit ? 'Tắt lửa' : 'Bật lửa';
+    } else if(foodKind){
+      hudText = `${stalls[selected].name} ×${me.wallet[foodKind]} · Click hoặc nút Ăn để dùng`;
+      useLabel = 'Ăn';
+    } else if(first){
+      hudText = 'Tay không · Click vung tay · Cuộn ra thoát góc nhìn thứ nhất';
+      useLabel = 'Đấm';
+    }
+  }
+
+  if(itemHud && hudText !== shownItemHud){
+    shownItemHud = hudText;
+    itemHud.hidden = !hudText;
+    if(hudText) itemHud.textContent = hudText;
+  }
+  if(touchUse && useLabel !== shownTouchUse){
+    shownTouchUse = useLabel;
+    touchUse.hidden = !useLabel;
+    if(useLabel) touchUse.textContent = useLabel;
+  }
+}
+
+function applyCameraModeUI(isFirst){
+  first = Boolean(isFirst);
+  get('eye').textContent = first ? 'Nhìn từ trên' : 'Góc nhìn thứ nhất';
+  if(!first){
+    adsToggled = false;
+    adsHeld = false;
+    pointerLocked = false;
+    scene?.setAds(false);
+    scene?.setPointerLock(false);
+  }
+  updateItemHud();
+}
+
 function syncEquippedOnMe(){
   ridingBike = activeVehicle === 'bike';
+  if(activeHeld !== 'ak47'){
+    adsToggled = false;
+    adsHeld = false;
+    akAutoFireHeld = false;
+    scene?.setAds(false);
+  }
   if(me){
     me.vehicle = activeVehicle;
     me.bike = ridingBike;
     me.held = activeHeld;
     me.lamboColor = lamboColor;
+    me.lighterLit = lighterLit;
+    me.headlights = lamboHeadlights;
+    me.nitro = isNitroActive;
+    me.selectedFood = getSelectedFoodKind();
     if(activeVehicle !== 'tank') me.turretYaw = 0;
     if(!ridingBike){ me.wheelie = 0; wheelieUntil = 0; }
   }
   const jumpBtn = get('touch-jump');
   if(jumpBtn){
-    jumpBtn.textContent = ridingBike ? 'Bốc đầu' : activeVehicle === 'tank' ? 'Pháo hoa' : activeVehicle === 'lambo' ? 'Nẹt pô' : 'Nhảy';
+    jumpBtn.textContent = ridingBike ? 'Bốc đầu' : activeVehicle === 'tank' ? 'Pháo hoa' : activeVehicle === 'lambo' ? 'Drift' : 'Nhảy';
   }
+  updateItemHud();
 }
 
 function setBike(enabled){
@@ -440,10 +548,12 @@ function equipItem(item){
     return {ok:false, message:`Bạn chưa sở hữu ${meta.name} (dùng /give ${key} hoặc /give all).`};
   }
   if(meta.kind === 'held'){
+    if(activeVehicle === 'lambo' || activeVehicle === 'tank') activeVehicle = null;
     activeHeld = key;
+    if(key === 'lighter') lighterLit = true;
     syncEquippedOnMe();
     selectSpecialSlot(key);
-    scene.triggerAudio(key === 'lighter' ? 'lighter' : 'equip');
+    scene.triggerAudio(key === 'lighter' ? 'lighter_flick' : 'equip');
     updateTray();
     const msg = key === 'lighter' ? 'Đã bật lửa Zippo phát sáng.' : 'Đã trang bị AK-47 3D.';
     toast(msg);
@@ -456,6 +566,7 @@ function equipItem(item){
   }
   stopEmote();
   standUpIfSeated();
+  activeHeld = null;
   activeVehicle = key;
   syncEquippedOnMe();
   selectSpecialSlot(key);
@@ -513,6 +624,119 @@ function setLamboColor(color){
   }
 }
 
+function tryFireAK47(){
+  if(!me || !scene || activeHeld !== 'ak47') return;
+  const now = performance.now();
+  if(akReloadUntil > now) return;
+  if(akAmmo <= 0){
+    if(!akHoldEmptyPlayed){
+      akHoldEmptyPlayed = true;
+      scene.triggerAudio('ak_empty');
+      toast('Hết đạn! Bấm R để nạp đạn.');
+    }
+    return;
+  }
+  if(now - akLastShotAt < 105) return;
+  akLastShotAt = now;
+  akAmmo--;
+  const fx = scene.fireAK47({ shooterId: me.id });
+  if(fx) sendActionFx('ak_shot', { origin: fx.origin, dir: fx.dir, pos: fx.pos }, true);
+  updateItemHud();
+}
+
+function startAK47Reload(){
+  if(!me || !scene || activeHeld !== 'ak47') return;
+  const now = performance.now();
+  if(akReloadUntil > now || akAmmo >= 30) return;
+  akReloadUntil = now + 1400;
+  scene.reloadAK47(1.4);
+  updateItemHud();
+  setTimeout(()=>{
+    akAmmo = 30;
+    akReloadUntil = 0;
+    akHoldEmptyPlayed = false;
+    updateItemHud();
+  }, 1400);
+}
+
+function fireTankCannon(){
+  if(!me || !scene || activeVehicle !== 'tank') return;
+  const now = performance.now();
+  if(now < tankFireCooldownUntil){
+    toast('Đang nạp đạn pháo xe tăng…');
+    return;
+  }
+  tankFireCooldownUntil = now + 1600;
+  const fx = scene.fireTank({ shooterId: me.id });
+  if(fx) sendActionFx('tank_fire', { origin: fx.origin, dir: fx.dir, pos: fx.pos }, true);
+}
+
+function toggleLighter(){
+  if(!me || !scene || activeHeld !== 'lighter') return;
+  lighterLit = !lighterLit;
+  me.lighterLit = lighterLit;
+  scene.triggerAudio('lighter_flick');
+  updateItemHud();
+}
+
+function flareLighter(){
+  if(!me || !scene || activeHeld !== 'lighter') return;
+  const pos = scene.triggerLighterFlare(me.id);
+  if(pos) sendActionFx('lighter_flick', { pos });
+  const incenseAct = worldActions.find(a => a.id === 'incense');
+  if(incenseAct && dist3(incenseAct, me) < incenseAct.r + 1.2){
+    scene.lightIncense();
+    toast('Đã dùng bật lửa Zippo thắp hương tưởng niệm Nguyễn Trãi!');
+  }
+}
+
+function honkLambo(){
+  if(!me || !scene || activeVehicle !== 'lambo') return;
+  scene.triggerAudio('lambo_horn');
+  sendActionFx('lambo_horn', { pos: [me.x, me.y ?? 0, me.z] });
+}
+
+function toggleLamboHeadlights(){
+  if(!me || !scene || activeVehicle !== 'lambo') return;
+  lamboHeadlights = lamboHeadlights === null ? true : !lamboHeadlights;
+  me.headlights = lamboHeadlights;
+  scene.triggerAudio('ui');
+  toast(lamboHeadlights ? 'Đã BẬT đèn pha & neon Lamborghini.' : 'Đã TẮT đèn pha & neon Lamborghini.');
+}
+
+function useSelectedFood(){
+  if(!me || !scene || selected > 2 || !me.wallet?.[items[selected]] || shopping) return;
+  scene.triggerEatFx(items[selected]);
+  void trade('eat', selected);
+}
+
+function handlePrimaryUse({ phase }){
+  if(!me || !scene || document.querySelector('dialog[open]')) return;
+  if(activeVehicle === 'tank'){
+    if(phase !== 'hold' && phase !== 'up') fireTankCannon();
+    return;
+  }
+  if(activeVehicle === 'lambo'){
+    if(phase !== 'hold' && phase !== 'up') honkLambo();
+    return;
+  }
+  if(activeHeld === 'ak47'){
+    if(phase === 'click' || phase === 'down' || phase === 'hold'){
+      akAutoFireHeld = (phase === 'down' || phase === 'hold');
+      akHoldEmptyPlayed = false;
+      tryFireAK47();
+    } else if(phase === 'up'){
+      akAutoFireHeld = false;
+      akHoldEmptyPlayed = false;
+    }
+    return;
+  }
+  if(phase === 'hold' || phase === 'up') return;
+  if(activeHeld === 'lighter'){ toggleLighter(); return; }
+  if(getSelectedFoodKind()){ useSelectedFood(); return; }
+  if(first){ scene.triggerSwing(); }
+}
+
 function jump(){
   if(!me||!scene)return;
   if(ridingBike){
@@ -523,12 +747,12 @@ function jump(){
     return;
   }
   if(activeVehicle === 'tank'){
-    scene.triggerTankPuff(me.id);
-    scene.triggerAudio('puff');
+    fireTankCannon();
     return;
   }
   if(activeVehicle === 'lambo'){
-    scene.triggerAudio('lambo');
+    scene.emitDrift({ x: me.x, y: me.y ?? 0, z: me.z }, me.facing ?? 0);
+    scene.triggerAudio(me.speed > 2.2 ? 'lambo_drift' : 'lambo_horn');
     return;
   }
   stopEmote();
@@ -730,6 +954,8 @@ function updateTray(){
     eatBtn.textContent = 'Ăn';
     eatBtn.disabled = selected > 2 || !me.wallet[items[selected]];
   }
+  if(me) me.selectedFood = getSelectedFoodKind();
+  updateItemHud();
 }
 get('eat').onclick = ()=>{
   if(selected <= 2){ void trade('eat', selected); return; }
@@ -1034,9 +1260,22 @@ document.addEventListener('keydown', e=>{
   if(e.key === 'Shift') keys.add(e.code);
   if(e.code === 'Space'){
     e.preventDefault();
-    if(flyMode){ keys.add('Space'); return; }
+    if(flyMode || activeVehicle === 'lambo'){ keys.add('Space'); if(!e.repeat && activeVehicle === 'lambo') jump(); return; }
     if(!e.repeat) jump();
     return;
+  }
+  if(e.code === 'KeyR' && activeHeld === 'ak47' && activeVehicle !== 'lambo' && activeVehicle !== 'tank' && !e.repeat){
+    e.preventDefault(); startAK47Reload(); return;
+  }
+  if(e.code === 'KeyF' && !e.repeat){
+    if(activeVehicle === 'lambo'){ e.preventDefault(); toggleLamboHeadlights(); return; }
+    if(activeHeld === 'lighter' && activeVehicle !== 'tank'){ e.preventDefault(); flareLighter(); return; }
+  }
+  if(e.code === 'KeyH' && activeVehicle === 'lambo' && !e.repeat){
+    e.preventDefault(); honkLambo(); return;
+  }
+  if(e.code === 'KeyP' && first && !e.repeat){
+    e.preventDefault(); scene?.setPointerLock(!scene.isPointerLocked()); return;
   }
   if(e.code === 'F5' && !e.ctrlKey && !e.metaKey && !e.shiftKey){
     e.preventDefault(); if(!e.repeat) get('eye').click(); return;
@@ -1067,6 +1306,24 @@ for(const button of document.querySelectorAll('[data-key]')){
   button.onpointerup = release; button.onpointercancel = release; button.onlostpointercapture = release;
 }
 get('touch-jump').onclick = ()=>jump();
+get('fpv-lock-btn')?.addEventListener('click', ()=>{
+  if(first && scene) scene.setPointerLock(!scene.isPointerLocked());
+});
+const touchUseBtn = get('touch-use');
+if(touchUseBtn){
+  touchUseBtn.onpointerdown = e=>{
+    if(!me) return;
+    e.preventDefault();
+    touchUseBtn.classList.add('held');
+    handlePrimaryUse({ phase: activeHeld === 'ak47' ? 'down' : 'click', button: 0 });
+  };
+  const endTouchUse = ()=>{
+    touchUseBtn.classList.remove('held');
+    if(activeHeld === 'ak47') handlePrimaryUse({ phase: 'up', button: 0 });
+  };
+  touchUseBtn.onpointerup = endTouchUse;
+  touchUseBtn.onpointercancel = endTouchUse;
+}
 
 document.addEventListener('visibilitychange', ()=>{
   if(document.hidden){
@@ -1077,14 +1334,21 @@ document.addEventListener('visibilitychange', ()=>{
     void poll();void pollMotion();openLiveMotion();
   }
 });
-document.addEventListener('keyup', e=>keys.delete(e.code));
-addEventListener('blur', ()=>keys.clear());
+document.addEventListener('keyup', e=>{
+  keys.delete(e.code);
+});
+addEventListener('blur', ()=>{
+  keys.clear();
+  akAutoFireHeld=false;
+  adsHeld=false;
+  if(activeHeld==='ak47') scene?.setAds(adsToggled);
+});
 document.addEventListener('focusin', e=>{ if(e.target.closest?.('input,textarea,select,dialog')) keys.clear(); });
 
 get('eye').onclick = ()=>{
   if(!scene) return;
-  first = !first; scene.firstPerson(first);
-  get('eye').textContent = first ? 'Nhìn từ trên' : 'Góc nhìn thứ nhất';
+  applyCameraModeUI(!first);
+  scene.firstPerson(first);
 };
 
 get('sit').onclick = ()=>{
@@ -1139,6 +1403,14 @@ function motion(dt){
   }
 
   const sprint = keys.has('ShiftLeft') || keys.has('ShiftRight');
+  const drifting = activeVehicle === 'lambo' && keys.has('Space') && (me.speed ?? 0) > 2.2;
+  isNitroActive = Boolean(activeVehicle === 'lambo' && sprint && (me.speed ?? 0) > 1.5);
+  steerSmoothed += (dx - steerSmoothed) * Math.min(1, dt * 10);
+  me.steerInput = steerSmoothed;
+  me.nitro = isNitroActive;
+  me.headlights = lamboHeadlights;
+  me.lighterLit = lighterLit;
+
   const inVehicle = Boolean(activeVehicle);
   const traction=groundTraction(me.x,me.z,scene?.getWeather()==='rain',inVehicle,indoors,me.y);
   if(ridingBike){
@@ -1147,13 +1419,39 @@ function motion(dt){
   }
   const raised=me.wheelie||0;
   const baseSpd = activeVehicle === 'lambo'
-    ? (sprint ? 22.5 : 16.0)
+    ? (isNitroActive ? 26.5 : sprint ? 23.0 : 16.0)
     : activeVehicle === 'tank'
       ? (sprint ? 11.5 : 8.5)
       : ridingBike
         ? (sprint ? 12.2 : 9.4)
         : (sprint ? 8.2 : 5.0);
   const maxSpd = baseSpd * (.75 + .25 * traction) * (1 - raised * .13) * speedScale;
+  if(isNitroActive){
+    const now = performance.now();
+    if(now - lastNitroFxAt > 55){
+      lastNitroFxAt = now;
+      scene?.emitNitro({ x: me.x, y: me.y ?? 0, z: me.z }, me.facing ?? 0);
+    }
+    if(now - lastNitroSoundAt > 900){
+      lastNitroSoundAt = now;
+      scene?.triggerAudio('lambo_nitro');
+      sendActionFx('lambo_nitro', {
+        pos: [me.x, me.y ?? 0, me.z],
+        dir: [Math.sin(me.facing ?? 0), 0, Math.cos(me.facing ?? 0)]
+      });
+    }
+  }
+  if(drifting){
+    const now = performance.now();
+    if(now - lastDriftFxAt > 70){
+      lastDriftFxAt = now;
+      scene?.emitDrift({ x: me.x, y: me.y ?? 0, z: me.z }, me.facing ?? 0);
+    }
+    if(now - lastDriftSoundAt > 420){
+      lastDriftSoundAt = now;
+      scene?.triggerAudio('lambo_drift');
+    }
+  }
 
   let wishX = 0, wishZ = 0, waypoint = null;
   if(dx || dz){
@@ -1249,15 +1547,17 @@ function frame(time){
   const modal=document.querySelector('dialog[open]');
   if(me){
     if(scene&&!modal)motion(dt);
+    if(akAutoFireHeld && activeHeld==='ak47' && !modal && scene) tryFireAK47();
     const zone = zoneAt(me.x, me.z, me.y);
     if(time-lastHud>=70){
     lastHud=time;
+    updateItemHud();
     const action = modal?null:nearby();
     void refreshCourt(time);
     updateSportHud(modal?null:scene?.getSportStatus(me)??huntHud());
 
     const areaText = action?.area ?? zone.label;
-    const hint=action?'Bấm E để: '+action.label:flyMode?'ĐANG BAY (NOCLIP) · WASD bay · Space lên · Shift xuống · /fly tắt':activeVehicle==='lambo'?'WASD lái Lamborghini · Shift turbo · Space nẹt pô':activeVehicle==='tank'?'WASD lái Xe tăng · Shift tăng tốc · Space bắn pháo hoa':ridingBike?'WASD đạp xe · Shift tăng tốc · Space bốc đầu':'WASD đi · Shift chạy · Space nhảy · E tương tác · G emote';
+    const hint=action?'Bấm E để: '+action.label:flyMode?'ĐANG BAY (NOCLIP) · WASD bay · Space lên · Shift xuống · /fly tắt':activeVehicle==='lambo'?'WASD lái Lamborghini · Shift Nitro · Space Drift · Click/H Còi · F Đèn':activeVehicle==='tank'?'WASD lái Xe tăng · Click/Space Khai hỏa · Rê chuột xoay tháp pháo':ridingBike?'WASD đạp xe · Shift tăng tốc · Space bốc đầu':'WASD đi · Shift chạy · Space nhảy · E tương tác · G emote';
     if(hint !== shownHint || areaText !== shownArea){
       shownHint = hint; shownArea = areaText;
       get('area').textContent = areaText;
@@ -1382,6 +1682,34 @@ async function initScene(){
       if(ev.type==='toast' && ev.text)toast(ev.text);
       if(ev.type==='sport-action')void playGame(ev.game,ev.action);
       if(ev.type==='splat-status'){ syncSplatBtn(); syncCalPanel?.(); }
+      if(ev.type==='camera-mode') applyCameraModeUI(ev.first);
+      if(ev.type==='pointer-lock'){ pointerLocked=Boolean(ev.locked); updateItemHud(); }
+      if(ev.type==='combat-hit' && (ev.hitPlayerId || (ev.kind==='tank' && !ev.remote))){
+        const xhair=get('fpv-crosshair');
+        if(xhair){
+          clearTimeout(hitmarkerTimer);
+          xhair.classList.add('hit');
+          hitmarkerTimer=setTimeout(()=>xhair.classList.remove('hit'),140);
+        }
+      }
+      if(ev.type==='canvas-use'){
+        if(ev.button===0) handlePrimaryUse(ev);
+        else if(ev.button===2 && activeHeld==='ak47' && activeVehicle!=='lambo' && activeVehicle!=='tank'){
+          if(ev.phase==='down'){
+            rmbDownAt=performance.now();
+            adsHeld=true;
+            scene?.setAds(true);
+            updateItemHud();
+          } else if(ev.phase==='up'){
+            const heldMs=performance.now()-rmbDownAt;
+            adsHeld=false;
+            if(heldMs<220) adsToggled=!adsToggled;
+            else adsToggled=false;
+            scene?.setAds(adsToggled);
+            updateItemHud();
+          }
+        }
+      }
     });
     scene.showHunt(hunt);
     get('open-emotes').hidden=false;
@@ -1463,9 +1791,8 @@ const commandConsole = setupCommandConsole({
   },
   setCameraMode(mode){
     if(!scene) return 'Cảnh 3D chưa sẵn sàng.';
-    first = mode === 'first';
+    applyCameraModeUI(mode === 'first');
     scene.firstPerson(first);
-    get('eye').textContent = first ? 'Nhìn từ trên' : 'Góc nhìn thứ nhất';
     return first ? 'Đã chuyển sang góc nhìn thứ nhất.' : 'Đã chuyển sang góc nhìn từ trên.';
   },
   setSplatMode(mode){

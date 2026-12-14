@@ -127,6 +127,31 @@ try{
   assert.equal((await s2.api('room')).players.find(p => p.id === s1id).emote, 'wave');
   ok('emote');
 
+  // Action FX broadcast + validation (/api/action-fx)
+  const fxCtrl = new AbortController();
+  const fxSse = await fetch(BASE + '/api/live-positions', {headers:{cookie:s2.cookie}, signal:fxCtrl.signal});
+  const fxReader = fxSse.body.getReader(); let fxBuf = '';
+  const gotFx = (async () => {
+    for(;;){
+      const {value, done} = await fxReader.read(); if(done) return null;
+      fxBuf += new TextDecoder().decode(value);
+      const m = fxBuf.match(/event: fx\ndata: (.+)\n/);
+      if(m) return JSON.parse(m[1]);
+    }
+  })();
+  await wait(80);
+  const fxRes = await s1.api('action-fx', {kind:'ak_shot', origin:[1.5, 1.4, 2.0], dir:[0, 0, 1], pos:[1.7, 1.35, 2.5]});
+  assert.equal(fxRes.ok, true);
+  const fxEvt = await Promise.race([gotFx, wait(2000).then(() => null)]);
+  fxCtrl.abort();
+  assert.equal(fxEvt?.id, s1id);
+  assert.equal(fxEvt?.kind, 'ak_shot');
+  assert.deepEqual(fxEvt?.origin, [1.5, 1.4, 2]);
+  await wait(80);
+  await assert.rejects(s1.api('action-fx', {kind:'invalid_fx'}), e => e.status === 400);
+  await assert.rejects(s1.api('action-fx', {kind:'ak_shot', origin:['bad', 0, 0]}), e => e.status === 400);
+  ok('/api/action-fx SSE broadcast & validation');
+
   // Khung lệnh đặc biệt (/api/cmd trong chế độ DEV_LOGIN)
   const cmdMoney = await s1.api('cmd', {action:'money', amount:50_000_000_000});
   assert.equal(cmdMoney.ok, true);
@@ -236,8 +261,31 @@ try{
 
   const page = await fetch(BASE + '/', {headers:{'accept-encoding':'gzip'}});
   assert.equal(page.status, 200);
+  assert.equal((await fetch(BASE + '/fpv-viewmodel.js')).status, 200);
+  assert.equal((await fetch(BASE + '/item-combat.js')).status, 200);
   assert.equal((await fetch(BASE + '/mock-server.cjs')).status, 404);
-  ok('phục vụ file tĩnh');
+
+  const manifestPath = path.join(ROOT, 'site', 'assets', 'models', 'manifest.json');
+  if(fs.existsSync(manifestPath)){
+    const manRes = await fetch(BASE + '/assets/models/manifest.json');
+    assert.equal(manRes.status, 200);
+    const manJson = await manRes.json();
+    const glbUrls = Object.values(manJson.models ?? {})
+      .map(m => m?.url)
+      .filter(u => typeof u === 'string' && /\.glb(\?|$)/i.test(u) && !/^https?:\/\//i.test(u));
+    assert.ok(glbUrls.length > 0, 'manifest.json phải liệt kê ít nhất 1 file .glb');
+    for(const rawUrl of glbUrls){
+      const urlPath = rawUrl.startsWith('/') ? rawUrl : `/assets/models/${rawUrl.replace(/^\.?\//, '')}`;
+      const glbRes = await fetch(BASE + urlPath);
+      assert.equal(glbRes.status, 200, `${urlPath} must return 200`);
+      assert.equal(glbRes.headers.get('content-type'), 'model/gltf-binary', `${urlPath} MIME must be model/gltf-binary`);
+      const bytes = Buffer.from(await glbRes.arrayBuffer());
+      assert.equal(bytes.subarray(0, 4).toString('ascii'), 'glTF', `${urlPath} must have glTF magic header`);
+    }
+    ok(`phục vụ file tĩnh + manifest (${glbUrls.length} .glb hợp lệ)`);
+  }else{
+    ok('phục vụ file tĩnh (/fpv-viewmodel.js, /item-combat.js)');
+  }
   console.log('\nTất cả kiểm thử đều qua.');
 }finally{
   await stop(server);

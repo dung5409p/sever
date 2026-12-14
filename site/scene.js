@@ -23,6 +23,9 @@ import {buildMemorial} from '/memorial.js';
 import {createPostFX} from '/postfx.js';
 import {createCampusAudio} from '/audio3d.js';
 import {createSplatLayer} from '/splat-layer.js';
+import {createSpecialItemsFactory} from '/special-items.js';
+import {createFpvViewmodel} from '/fpv-viewmodel.js';
+import {createItemCombat} from '/item-combat.js';
 
 export {
   FLOOR_H, stalls, mailSpot, tableSpot, classrooms, benches,
@@ -61,6 +64,13 @@ export function makeScene(T, root, onEvent = () => {}){
   const postfx=createPostFX(T,renderer,scene);
   const audio=createCampusAudio();
   const splatLayer=createSplatLayer(T,renderer,scene);
+  const specialFactory=createSpecialItemsFactory(T);
+  void specialFactory.preloadModels();
+  const fpvViewmodel=createFpvViewmodel(T,specialFactory);
+  const itemCombat=createItemCombat(T,scene,{
+    triggerAudio: name => audio.trigger(name),
+    onHit: info => onEvent({ type: 'combat-hit', ...info })
+  });
   const mixamoSystem=createMixamoCharacterSystem(T);
   let avatarStyle='mixamo';
   void mixamoSystem.init().then(res=>{
@@ -90,6 +100,7 @@ export function makeScene(T, root, onEvent = () => {}){
   let angle = 0.28, targetAngle = angle, zoom = 1.0, targetZoom = 1.0;
   let povZoom=1, targetPovZoom=1;
   let first = false, pitch = 0;
+  let targetEyesFov = 60, zoomSwitchLockUntil = 0;
 
   // =========================================================================
   // 1. ÁNH SÁNG NẮNG SÁNG TƯƠNG PHẢN CAO, SKY DOME TRỜI XANH & PMREM PBR THẬT
@@ -2183,6 +2194,24 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
   const buildingLayerSet = new Set();
   for(const b of Object.values(buildingLayers)){ b.floors.forEach(fg => buildingLayerSet.add(fg)); buildingLayerSet.add(b.roof); }
   const staticCampusNodes = scene.children.filter(obj => !preWorldObjects.has(obj) && !buildingLayerSet.has(obj) && obj !== liveBoardMesh);
+  const nonSolidSet = new Set([waterDisc, rippleRing, ...fountainDrops.map(d => d.mesh), ...incenseSmoke.map(s => s.mesh)]);
+  const worldMeshes = [];
+  const collectSolidMeshes = rootObj => {
+    rootObj?.traverse?.(obj => {
+      if(!obj.isMesh || obj.isSprite || obj.isPoints || obj.isLine) return;
+      if(nonSolidSet.has(obj)) return;
+      if(obj.userData?.noRaycast || obj.userData?.isSky || obj.userData?.isWater) return;
+      const matObj = Array.isArray(obj.material) ? obj.material[0] : obj.material;
+      if(matObj && matObj.transparent && (matObj.opacity ?? 1) < 0.7 && !(matObj.alphaTest > 0)) return;
+      worldMeshes.push(obj);
+    });
+  };
+  for(const b of Object.values(buildingLayers)){
+    b.floors.forEach(collectSolidMeshes);
+    collectSolidMeshes(b.roof);
+  }
+  staticCampusNodes.forEach(collectSolidMeshes);
+  collectSolidMeshes(liveBoardMesh);
   let lastSplatOnly = false;
   const sports = createSportsSystem(T, scene, makeCanvasTex, onEvent);
   const atmosphere = createAtmosphereSystem(T, scene, {
@@ -2211,6 +2240,7 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
     eyes.aspect=ratio;
     eyes.zoom=povZoom;
     eyes.updateProjectionMatrix();
+    fpvViewmodel.setAspect(ratio);
   }
   function flushViewport(){
     if(!viewportDirty)return;
@@ -2233,23 +2263,82 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
   window.addEventListener('resize',()=>{viewportDirty=layoutDirty=true;});
 
   const pointers=new Map();
-  let pinchDistance=0;
-  const clampZoom=value=>Math.max(.45,Math.min(2.15,value));
+  let pinchDistance=0, downTrack=null, adsActive=false, lastSelfState=null;
+  const clampZoom=value=>Math.max(.34,Math.min(2.15,value));
+  const clampPovZoom=value=>Math.max(1.0,Math.min(1.35,value));
+  function setFirstPerson(on, { fromZoom = false, emit = false } = {}){
+    const next = Boolean(on);
+    const changed = first !== next;
+    first = next;
+    camera = first ? eyes : overhead;
+    if(first){
+      povZoom = 1;
+      targetPovZoom = 1;
+      if(fromZoom){
+        eyes.fov = 72;
+        targetEyesFov = 60;
+        zoomSwitchLockUntil = performance.now() + 260;
+      } else {
+        eyes.fov = 60;
+        targetEyesFov = 60;
+      }
+      eyes.zoom = povZoom;
+      eyes.updateProjectionMatrix();
+    } else {
+      povZoom = 1;
+      targetPovZoom = 1;
+      adsActive = false;
+      fpvViewmodel.setAds(false);
+      if(document.pointerLockElement === canvas) document.exitPointerLock?.();
+      if(fromZoom){
+        zoom = 0.42;
+        targetZoom = 0.56;
+        zoomSwitchLockUntil = performance.now() + 260;
+      } else {
+        targetZoom = Math.max(targetZoom, 0.62);
+        zoom = Math.max(zoom, 0.52);
+      }
+      updateProjection();
+    }
+    if(emit || (fromZoom && changed)){
+      onEvent({ type: 'camera-mode', first });
+    }
+  }
   function touchDistance(){
     const [a,b]=pointers.values();
     return Math.hypot(a.x-b.x,a.y-b.y);
   }
   canvas.addEventListener('wheel',event=>{
-    if(first)return;
     event.preventDefault();
-    targetZoom=clampZoom(targetZoom+Math.sign(event.deltaY)*.14);
+    const now=performance.now();
+    if(!first){
+      const zoomingIn=event.deltaY<0;
+      targetZoom=clampZoom(targetZoom+Math.sign(event.deltaY)*.14);
+      if(zoomingIn && targetZoom<=.36 && now>=zoomSwitchLockUntil){
+        setFirstPerson(true,{fromZoom:true});
+      }
+      return;
+    }
+    const zoomingOut=event.deltaY>0;
+    targetPovZoom=clampPovZoom(targetPovZoom-Math.sign(event.deltaY)*.12);
+    if(zoomingOut && targetPovZoom<=1.02 && now>=zoomSwitchLockUntil){
+      setFirstPerson(false,{fromZoom:true});
+    }
   },{passive:false});
   canvas.addEventListener('pointerdown',event=>{
     if(event.button!==0 || pointers.size>=2)return;
     if(pointers.size && (event.pointerType!=='touch' || pointers.values().next().value.type!=='touch'))return;
     pointers.set(event.pointerId,{x:event.clientX,y:event.clientY,type:event.pointerType});
     canvas.setPointerCapture(event.pointerId);
-    if(pointers.size===2)pinchDistance=touchDistance();
+    if(pointers.size===2){
+      pinchDistance=touchDistance();
+      downTrack=null;
+    } else if(pointers.size===1 && document.pointerLockElement!==canvas){
+      downTrack={
+        id:event.pointerId,startX:event.clientX,startY:event.clientY,
+        downAt:performance.now(),moved:false,holding:false,pointerType:event.pointerType
+      };
+    }
   });
   canvas.addEventListener('pointermove',event=>{
     const point=pointers.get(event.pointerId);
@@ -2260,21 +2349,90 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
     if(pointers.size===2){
       const distance=touchDistance();
       if(distance>8 && pinchDistance>8){
-        if(first)targetPovZoom=Math.max(.9,Math.min(1.4,targetPovZoom*distance/pinchDistance));
-        else targetZoom=clampZoom(targetZoom*pinchDistance/distance);
+        const now=performance.now();
+        if(first){
+          const zoomingOut=distance<pinchDistance;
+          targetPovZoom=clampPovZoom(targetPovZoom*distance/pinchDistance);
+          if(zoomingOut && targetPovZoom<=1.02 && now>=zoomSwitchLockUntil){
+            setFirstPerson(false,{fromZoom:true});
+          }
+        } else {
+          const zoomingIn=distance>pinchDistance;
+          targetZoom=clampZoom(targetZoom*pinchDistance/distance);
+          if(zoomingIn && targetZoom<=.36 && now>=zoomSwitchLockUntil){
+            setFirstPerson(true,{fromZoom:true});
+          }
+        }
       }
       pinchDistance=distance;
       return;
     }
+    if(downTrack && downTrack.id===event.pointerId && !downTrack.moved){
+      if(Math.hypot(event.clientX-downTrack.startX,event.clientY-downTrack.startY)>=6){
+        downTrack.moved=true;
+        if(downTrack.holding){
+          downTrack.holding=false;
+          onEvent({type:'canvas-use',phase:'up',button:0,pointerType:downTrack.pointerType});
+        }
+      }
+    }
     targetAngle-=dx*(first ? .006 : .005);
-    if(first)pitch=Math.max(-1.15,Math.min(1.15,pitch-dy*.005));
+    if(first){
+      pitch=Math.max(-1.15,Math.min(1.15,pitch-dy*.005));
+      fpvViewmodel.addLookDelta(dx,dy);
+    }
   });
   function releasePointer(event){
+    if(downTrack && downTrack.id===event.pointerId){
+      if(event.type==='pointerup' && !downTrack.moved && !downTrack.holding){
+        onEvent({type:'canvas-use',phase:'click',button:0,pointerType:downTrack.pointerType});
+      }
+      if(downTrack.holding){
+        onEvent({type:'canvas-use',phase:'up',button:0,pointerType:downTrack.pointerType});
+      }
+      downTrack=null;
+    }
     if(pointers.delete(event.pointerId))pinchDistance=0;
   }
   for(const type of ['pointerup','pointercancel','lostpointercapture']){
     canvas.addEventListener(type,releasePointer);
   }
+  canvas.addEventListener('mousedown',event=>{
+    if(document.querySelector('dialog[open]'))return;
+    if(event.button===2){
+      onEvent({type:'canvas-use',phase:'down',button:2,pointerType:'mouse'});
+      return;
+    }
+    if(event.button===0 && document.pointerLockElement===canvas){
+      onEvent({type:'canvas-use',phase:'down',button:0,pointerType:'mouse'});
+    }
+  });
+  window.addEventListener('mouseup',event=>{
+    if(event.button===2){
+      onEvent({type:'canvas-use',phase:'up',button:2,pointerType:'mouse'});
+    } else if(event.button===0 && document.pointerLockElement===canvas){
+      onEvent({type:'canvas-use',phase:'up',button:0,pointerType:'mouse'});
+    }
+  });
+  canvas.addEventListener('contextmenu',event=>{
+    if(lastSelfState?.held==='ak47' || document.pointerLockElement===canvas){
+      event.preventDefault();
+    }
+  });
+  document.addEventListener('pointerlockchange',()=>{
+    const locked=document.pointerLockElement===canvas;
+    onEvent({type:'pointer-lock',locked});
+  });
+  document.addEventListener('mousemove',event=>{
+    if(document.pointerLockElement!==canvas || document.querySelector('dialog[open]'))return;
+    const dx=Math.max(-180,Math.min(180,event.movementX||0));
+    const dy=Math.max(-180,Math.min(180,event.movementY||0));
+    targetAngle-=dx*(first ? .0045 : .005);
+    if(first){
+      pitch=Math.max(-1.15,Math.min(1.15,pitch-dy*.0045));
+      fpvViewmodel.addLookDelta(dx,dy);
+    }
+  });
 
   const focusRing=new T.Mesh(new T.RingGeometry(.48,.58,40),new T.MeshBasicMaterial({
     color:0xffdd68,side:T.DoubleSide,depthTest:false,transparent:true,opacity:.92
@@ -2313,8 +2471,160 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
     }
   }
 
+  const aimOrigin = new T.Vector3(), aimDir = new T.Vector3(), muzzleVec = new T.Vector3(), shakeVec = new T.Vector3();
   return {
-    firstPerson(on){ first=on;camera=on?eyes:overhead; },
+    firstPerson(on){ setFirstPerson(on, { fromZoom: false, emit: false }); },
+    setPointerLock(on){
+      if(on){
+        try{
+          const p = canvas.requestPointerLock?.();
+          if(p && typeof p.catch === 'function') p.catch(()=>{});
+        }catch{}
+      } else if(document.pointerLockElement === canvas){
+        document.exitPointerLock?.();
+      }
+    },
+    isPointerLocked(){ return document.pointerLockElement === canvas; },
+    setAds(on){
+      adsActive = Boolean(on);
+      fpvViewmodel.setAds(adsActive);
+    },
+    fireAK47({ shooterId } = {}){
+      const actor = shooterId ? people.get(shooterId) : null;
+      if(first){
+        camera.updateMatrixWorld(true);
+        camera.getWorldPosition(aimOrigin);
+        camera.getWorldDirection(aimDir);
+        fpvViewmodel.getMuzzleWorldPos(camera, muzzleVec);
+      } else {
+        const yaw = actor?.yaw ?? lastSelfState?.facing ?? 0;
+        const px = lastSelfState?.x ?? actor?.body?.position?.x ?? 0;
+        const py = lastSelfState?.y ?? actor?.body?.position?.y ?? 0;
+        const pz = lastSelfState?.z ?? actor?.body?.position?.z ?? 0;
+        aimOrigin.set(px, py + 1.38, pz);
+        aimDir.set(Math.sin(yaw), 0, Math.cos(yaw)).normalize();
+        if(actor?.props?.ak47?.muzzleAnchor){
+          actor.props.ak47.muzzleAnchor.getWorldPosition(muzzleVec);
+        } else {
+          muzzleVec.copy(aimOrigin).addScaledVector(aimDir, 0.68);
+        }
+      }
+      fpvViewmodel.triggerShot();
+      if(actor) actor.akRecoil = 1.0;
+      audio.trigger('ak_shot');
+      const res = itemCombat.fireAK47({
+        origin: aimOrigin,
+        dir: aimDir,
+        muzzlePos: muzzleVec,
+        shooterId,
+        worldMeshes,
+        playersMap: people,
+        remote: false
+      });
+      return {
+        ...res,
+        origin: [aimOrigin.x, aimOrigin.y, aimOrigin.z],
+        dir: [aimDir.x, aimDir.y, aimDir.z],
+        pos: [muzzleVec.x, muzzleVec.y, muzzleVec.z]
+      };
+    },
+    reloadAK47(durationSec = 1.4){
+      fpvViewmodel.triggerReload(durationSec);
+      audio.trigger('ak_reload');
+    },
+    fireTank({ shooterId } = {}){
+      const actor = shooterId ? people.get(shooterId) : null;
+      if(first){
+        camera.updateMatrixWorld(true);
+        camera.getWorldDirection(aimDir);
+        fpvViewmodel.getMuzzleWorldPos(camera, muzzleVec);
+        aimDir.y += 0.04;
+        aimDir.normalize();
+      } else {
+        const px = lastSelfState?.x ?? actor?.body?.position?.x ?? 0;
+        const py = lastSelfState?.y ?? actor?.body?.position?.y ?? 0;
+        const pz = lastSelfState?.z ?? actor?.body?.position?.z ?? 0;
+        const worldTurretYaw = (actor?.yaw ?? lastSelfState?.facing ?? 0) + (lastSelfState?.turretYaw ?? 0);
+        aimDir.set(Math.sin(worldTurretYaw), 0.08, Math.cos(worldTurretYaw)).normalize();
+        if(actor?.vehicles?.tank?.muzzleAnchor){
+          actor.vehicles.tank.muzzleAnchor.getWorldPosition(muzzleVec);
+        } else {
+          muzzleVec.set(px + Math.sin(worldTurretYaw) * 3.1, py + 1.48, pz + Math.cos(worldTurretYaw) * 3.1);
+        }
+      }
+      fpvViewmodel.triggerTankFire();
+      if(actor){
+        actor.tankRecoil = 0.95;
+        actor.vehicles?.tank?.setRecoil?.(0.95);
+      }
+      audio.trigger('tank_fire');
+      itemCombat.fireTankShell({
+        origin: muzzleVec,
+        dir: aimDir,
+        shooterId,
+        remote: false
+      });
+      return {
+        origin: [muzzleVec.x, muzzleVec.y, muzzleVec.z],
+        dir: [aimDir.x, aimDir.y, aimDir.z],
+        pos: [muzzleVec.x, muzzleVec.y, muzzleVec.z]
+      };
+    },
+    triggerLighterFlare(playerId){
+      const actor = playerId ? people.get(playerId) : null;
+      fpvViewmodel.triggerLighterFlare();
+      actor?.props?.lighter?.triggerFlare?.();
+      if(first){
+        camera.updateMatrixWorld(true);
+        fpvViewmodel.getMuzzleWorldPos(camera, muzzleVec);
+      } else if(actor?.props?.lighter?.flameAnchor){
+        actor.props.lighter.flameAnchor.getWorldPosition(muzzleVec);
+      } else {
+        const px = lastSelfState?.x ?? 0, py = lastSelfState?.y ?? 0, pz = lastSelfState?.z ?? 0;
+        const yaw = actor?.yaw ?? lastSelfState?.facing ?? 0;
+        muzzleVec.set(px + Math.sin(yaw) * 0.45, py + 1.18, pz + Math.cos(yaw) * 0.45);
+      }
+      itemCombat.emitLighterSparks(muzzleVec);
+      audio.trigger('lighter_flick');
+      return [muzzleVec.x, muzzleVec.y, muzzleVec.z];
+    },
+    triggerEatFx(kind = 'bread'){
+      fpvViewmodel.triggerEat();
+      audio.trigger('eat');
+      if(first){
+        camera.updateMatrixWorld(true);
+        fpvViewmodel.getMuzzleWorldPos(camera, muzzleVec);
+      } else {
+        const px = lastSelfState?.x ?? 0, py = lastSelfState?.y ?? 0, pz = lastSelfState?.z ?? 0;
+        const yaw = lastSelfState?.facing ?? 0;
+        muzzleVec.set(px + Math.sin(yaw) * 0.35, py + 1.32, pz + Math.cos(yaw) * 0.35);
+      }
+      itemCombat.emitEatCrumbs(muzzleVec, kind);
+    },
+    triggerSwing(){
+      fpvViewmodel.triggerSwing();
+      audio.trigger('swing');
+    },
+    emitNitro(pos, yaw){
+      itemCombat.emitNitroFlame(pos, yaw);
+    },
+    emitDrift(pos, yaw){
+      itemCombat.emitDriftSmoke(pos, yaw);
+    },
+    playRemoteFx(fx){
+      if(!fx) return;
+      const actor = fx.id ? people.get(fx.id) : null;
+      if(actor){
+        if(fx.kind === 'ak_shot') actor.akRecoil = 1.0;
+        else if(fx.kind === 'tank_fire'){
+          actor.tankRecoil = 0.95;
+          actor.vehicles?.tank?.setRecoil?.(0.95);
+        } else if(fx.kind === 'lighter_flick'){
+          actor.props?.lighter?.triggerFlare?.();
+        }
+      }
+      itemCombat.playRemoteFx(fx, people, worldMeshes);
+    },
     rotate(){ targetAngle += Math.PI / 4; },
     markFocus(point){
       focusRing.visible=!!point;
@@ -2408,15 +2718,26 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
       if(gpuLost || renderer.getContext().isContextLost())return;
       flushViewport();
       if(!viewWidth||!viewHeight)return;
+      if(downTrack && !downTrack.moved && !downTrack.holding && (performance.now() - downTrack.downAt) > 120){
+        downTrack.holding = true;
+        onEvent({type:'canvas-use',phase:'hold',button:0,pointerType:downTrack.pointerType});
+      }
+      const self=players.find(p=>p.id===myId);
+      lastSelfState=self||null;
+      const desiredFov = (first && adsActive && self?.held === 'ak47')
+        ? 48
+        : (first && self?.vehicle === 'lambo' && self?.nitro)
+          ? 68
+          : 60;
+      if(first) targetEyesFov = desiredFov;
       angle += (targetAngle - angle) * Math.min(1, dt * 8);
       const blend=Math.min(1,dt*8);
-      if(Math.abs(targetZoom-zoom)>.002 || Math.abs(targetPovZoom-povZoom)>.002){
+      if(Math.abs(targetZoom-zoom)>.002 || Math.abs(targetPovZoom-povZoom)>.002 || Math.abs(targetEyesFov-eyes.fov)>.05){
         zoom+=(targetZoom-zoom)*blend;
         povZoom+=(targetPovZoom-povZoom)*blend;
+        eyes.fov+=(targetEyesFov-eyes.fov)*Math.min(1,dt*10);
         updateProjection();
       }
-
-      const self=players.find(p=>p.id===myId);
       const goalOffset=parkingOpen?parkingGate.slide:0;
       const nextOffset=gateOffset+Math.sign(goalOffset-gateOffset)*Math.min(Math.abs(goalOffset-gateOffset),dt*4.4);
       const next=parkingGateBounds(nextOffset);
@@ -2515,16 +2836,18 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
       realSky.update(realism,quality,skyFrame,t,lite);
       campusShader.update(realism,quality,atmosphere.getWeather(),dt,lite,t);
 
+      itemCombat.update(dt, t, worldMeshes, getGroundY);
+      itemCombat.getShakeOffset(shakeVec);
       if(first && self){
         const seat=self.seated?findOccupiedSeat(self.x,self.z,self.y??0):null;
         const veh = self.vehicle ?? (self.bike ? 'bike' : null);
         const eyeH = self.seated ? (seatProfile[seat?.kind]?.height??.50)+.75 : veh === 'tank' ? 2.15 : veh === 'lambo' ? 1.08 : veh === 'bike' ? 1.43 : 1.40;
-        eyes.position.set(self.x, (self.y ?? 0) + eyeH, self.z);
-        eyes.lookAt(self.x - Math.sin(angle), eyes.position.y + Math.tan(pitch), self.z - Math.cos(angle));
+        eyes.position.set(self.x + shakeVec.x, (self.y ?? 0) + eyeH + shakeVec.y, self.z + shakeVec.z);
+        eyes.lookAt(self.x + shakeVec.x - Math.sin(angle), eyes.position.y + Math.tan(pitch), self.z + shakeVec.z - Math.cos(angle));
       } else {
         const dist = cut ? 26 : 36;
         const elev = cut ? 23 : 28;
-        overhead.position.set(camX + Math.sin(angle)*dist, camY + elev, camZ + Math.cos(angle)*dist);
+        overhead.position.set(camX + Math.sin(angle)*dist + shakeVec.x, camY + elev + shakeVec.y, camZ + Math.cos(angle)*dist + shakeVec.z);
         overhead.lookAt(camX, camY + 1.0, camZ);
       }
       camera.updateMatrixWorld();
@@ -2540,7 +2863,7 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
             actor.label.remove();
             if(actor.mixamo) mixamoSystem.disposeInstance(actor.mixamo);
           }
-          actor = createCharacter(T, p, root, scene, mixamoSystem);
+          actor = createCharacter(T, p, root, scene, mixamoSystem, specialFactory);
           actor.look = JSON.stringify(p.avatar ?? null);
           people.set(p.id, actor);
         }
@@ -2561,6 +2884,7 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
           isNight: skyFrame.night > 0.25,
           avatarStyle,
           mixamoSystem,
+          specialFactory,
           T
         });
       }
@@ -2608,6 +2932,26 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
         rainFactor,
         sunsetFactor: skyFrame.twilight
       });
+      const selfVehicle = self?.vehicle ?? (self?.bike ? 'bike' : null);
+      const selfGrounded = self
+        ? (Math.abs((self.y ?? 0) - getGroundY(self.x, self.z, self.y ?? 0)) < 0.14 && !self.seated)
+        : true;
+      fpvViewmodel.syncLighting(skyFrame, sun.position);
+      fpvViewmodel.update({
+        first,
+        avatar: self?.avatar,
+        held: self?.held ?? null,
+        foodKind: self?.selectedFood ?? null,
+        vehicle: selfVehicle,
+        speed: self?.speed ?? 0,
+        grounded: selfGrounded,
+        vy: self?.vy ?? 0,
+        steerInput: self?.steerInput ?? 0,
+        lighterLit: self?.lighterLit !== false,
+        nitro: Boolean(self?.nitro),
+        lamboColor: self?.lamboColor || 'yellow'
+      }, dt, t);
+
       const usePostFX = realism && quality === 'high';
       postfx.setConfig({
         enabled: usePostFX,
@@ -2616,7 +2960,7 @@ transformed.y += cos(pin * 4.5 - uFlagTime * 4.2) * 0.035 * pin;`
         nightFactor: skyFrame.night,
         rainFactor
       });
-      postfx.render(camera);
+      postfx.render(camera, fpvViewmodel.getOverlay());
       if(showCanvasAfterDraw && !renderer.getContext().isContextLost()){
         canvas.style.visibility='visible';showCanvasAfterDraw=false;
       }

@@ -33,6 +33,8 @@
 <main class="campus-layout">
   <section class="stage" id="stage" aria-label="Khuôn viên THPT Nguyễn Trãi 3D">
     <div id="scene"></div>
+    <div id="fpv-crosshair" aria-hidden="true" hidden><span class="xhair-h"></span><span class="xhair-v"></span><span class="xhair-dot"></span><span class="xhair-hit"></span></div>
+    <button id="fpv-lock-btn" type="button" hidden>Khóa chuột [P]</button>
     <div class="scene-top">
       <div class="top-left-badges"><span id="area">Sân chính · THPT Nguyễn Trãi</span><span id="clock-badge"><b id="clock-time"></b><span id="clock-detail">Giờ thực</span></span></div>
       <div class="scene-tools">
@@ -66,6 +68,7 @@
       </div></details>
       </div>
     </div>
+    <div id="item-hud" role="status" hidden></div>
     <section class="tray">
       <div><h2>Túi vật phẩm</h2><div id="inventory"></div><p id="tray-text">Mua đồ tại Căng tin phía sau dãy nhà chính.</p></div>
       <button id="eat" class="outline" disabled>Ăn</button>
@@ -73,7 +76,7 @@
     <div class="touch-controls" aria-label="Điều khiển cảm ứng"><div class="dpad">
 <button data-key="KeyW" aria-label="Đi lên">▲</button><button data-key="KeyA" aria-label="Sang trái">◀</button>
 <button data-key="KeyS" aria-label="Đi xuống">▼</button><button data-key="KeyD" aria-label="Sang phải">▶</button></div>
-<div class="touch-actions"><button id="touch-jump">Nhảy</button><button data-key="ShiftLeft">Chạy</button></div></div>
+<div class="touch-actions"><button id="touch-use" type="button" hidden>Dùng</button><button id="touch-jump">Nhảy</button><button data-key="ShiftLeft">Chạy</button></div></div>
     <button id="open-emotes" type="button" aria-expanded="false" aria-controls="emote-menu" hidden>Emote <kbd>G</kbd></button>
     <section id="emote-menu" class="emote-popover" aria-labelledby="emote-title" hidden>
       <div class="emote-bar">

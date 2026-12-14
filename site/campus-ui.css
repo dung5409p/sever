@@ -265,3 +265,86 @@ button:disabled{opacity:.5;box-shadow:none}
 .splat-calibrate output{text-align:right;font-variant-numeric:tabular-nums;color:#c3e8f5}
 .splat-calibrate .cal-actions{display:flex;gap:5px;margin-top:3px}
 .splat-calibrate button{flex:1;padding:4px 6px;font-size:.72rem;min-height:28px}
+
+/* ============================================================================
+ * FPV HUD: Crosshair, Hitmarker, Item Status Badge & Pointer Lock Toggle
+ * ========================================================================== */
+#fpv-crosshair{
+  position:absolute;left:50%;top:50%;width:28px;height:28px;transform:translate(-50%,-50%);
+  pointer-events:none;z-index:4;
+}
+#fpv-crosshair .xhair-h,#fpv-crosshair .xhair-v{
+  position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
+  pointer-events:none;
+}
+#fpv-crosshair .xhair-h::before,#fpv-crosshair .xhair-h::after,
+#fpv-crosshair .xhair-v::before,#fpv-crosshair .xhair-v::after{
+  content:"";position:absolute;background:#f8fffd;
+  box-shadow:0 0 0 1px rgba(12,20,34,.75),0 1px 3px rgba(0,0,0,.45);
+  border-radius:1px;transition:transform .12s ease,opacity .12s ease;
+}
+#fpv-crosshair .xhair-h::before,#fpv-crosshair .xhair-h::after{top:-1px;width:6px;height:2px}
+#fpv-crosshair .xhair-h::before{right:4px}
+#fpv-crosshair .xhair-h::after{left:4px}
+#fpv-crosshair .xhair-v::before,#fpv-crosshair .xhair-v::after{left:-1px;width:2px;height:6px}
+#fpv-crosshair .xhair-v::before{bottom:4px}
+#fpv-crosshair .xhair-v::after{top:4px}
+#fpv-crosshair .xhair-dot{
+  position:absolute;left:50%;top:50%;width:2px;height:2px;margin:-1px 0 0 -1px;
+  border-radius:50%;background:#ffffff;box-shadow:0 0 0 1px rgba(12,20,34,.7);
+}
+#fpv-crosshair.ads .xhair-h::before{transform:translateX(2px)}
+#fpv-crosshair.ads .xhair-h::after{transform:translateX(-2px)}
+#fpv-crosshair.ads .xhair-v::before{transform:translateY(2px)}
+#fpv-crosshair.ads .xhair-v::after{transform:translateY(-2px)}
+#fpv-crosshair.ads .xhair-dot{background:#ffd966;width:3px;height:3px;margin:-1.5px 0 0 -1.5px}
+#fpv-crosshair .xhair-hit{
+  position:absolute;left:50%;top:50%;width:22px;height:22px;transform:translate(-50%,-50%) rotate(45deg) scale(.75);
+  opacity:0;transition:opacity .08s ease,transform .08s ease;
+}
+#fpv-crosshair .xhair-hit::before,#fpv-crosshair .xhair-hit::after{
+  content:"";position:absolute;left:50%;top:50%;background:#ff4b4b;
+  box-shadow:0 0 5px rgba(255,60,60,.85);border-radius:1px;
+}
+#fpv-crosshair .xhair-hit::before{width:18px;height:2.5px;transform:translate(-50%,-50%)}
+#fpv-crosshair .xhair-hit::after{width:2.5px;height:18px;transform:translate(-50%,-50%)}
+#fpv-crosshair.hit .xhair-hit{opacity:1;transform:translate(-50%,-50%) rotate(45deg) scale(1)}
+
+#fpv-lock-btn{
+  position:absolute;z-index:5;top:52px;right:12px;
+  padding:5px 10px;border-radius:8px;min-height:30px;
+  font:700 .74rem var(--campus-font,Arial,system-ui,sans-serif);
+  color:#eaf4ff;background:rgba(16,30,48,.86);
+  border:1px solid rgba(130,200,245,.45);
+  box-shadow:0 3px 10px rgba(8,18,36,.42);
+  pointer-events:auto;
+}
+#fpv-lock-btn:hover{background:rgba(30,54,82,.94)}
+#fpv-lock-btn[aria-pressed=true]{
+  color:#d9ffef;background:rgba(20,92,76,.9);border-color:#7be0bc;
+}
+@media(pointer:coarse){#fpv-lock-btn{display:none!important}}
+
+#item-hud{
+  position:absolute;z-index:4;left:50%;bottom:128px;transform:translateX(-50%);
+  max-width:min(92vw,660px);padding:5px 12px;border-radius:999px;
+  background:rgba(15,26,42,.86);color:#f6eed6;
+  border:1px solid rgba(154,196,232,.36);
+  box-shadow:0 4px 14px rgba(6,14,28,.45);
+  font:650 .76rem/1.25 var(--campus-font,Arial,system-ui,sans-serif);
+  text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  pointer-events:none;
+}
+@media(pointer:coarse),(max-width:760px){
+  #item-hud{
+    bottom:calc(var(--touch-bottom,9px) + 148px);
+    max-width:calc(100% - 20px);font-size:.69rem;padding:4px 9px;
+  }
+  .campus-layout .touch-actions #touch-use{
+    background:linear-gradient(#ffdf8a 12%,#f0aa43 12% 78%,#bd7924 78%);
+    color:#1f2432;
+  }
+}
+@media(orientation:landscape) and (max-height:510px) and (pointer:coarse){
+  #item-hud{bottom:calc(var(--touch-bottom,9px) + 135px);font-size:.66rem}
+}

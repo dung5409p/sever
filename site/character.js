@@ -6,7 +6,11 @@ import {createSpecialItemsFactory} from '/special-items.js';
 
 const texCache = new Map();
 let specialItemsFactory = null;
-function getSpecialFactory(T){
+function getSpecialFactory(T, provided = null){
+  if(provided){
+    specialItemsFactory = provided;
+    return provided;
+  }
   if(!specialItemsFactory) specialItemsFactory = createSpecialItemsFactory(T);
   return specialItemsFactory;
 }
@@ -389,7 +393,8 @@ function getSharedGeos(T){
   return sharedGeos;
 }
 
-export function createCharacter(T, player, root, scene, mixamoSystem = null){
+export function createCharacter(T, player, root, scene, mixamoSystem = null, specialFactory = null){
+  if(specialFactory) specialItemsFactory = specialFactory;
   const outfit = player.avatar ?? avatarDefaults;
   const skinHex = skinTones[outfit.skin] ?? '#ffd9c3';
   const hairHex = hairTones[outfit.hairColor] ?? '#3b2f2f';
@@ -692,6 +697,8 @@ export function createCharacter(T, player, root, scene, mixamoSystem = null){
     props: { ak47: null, lighter: null },
     vehicles: { lambo: null, tank: null },
     lamboColor: null,
+    akRecoil: 0,
+    tankRecoil: 0,
     faceMat, faceOpenT, faceBlinkT, blinkTimer: 2.5 + Math.random() * 2.5, isBlinking: false,
     bike:{group:bikeGroup, wheels:[wFront, wBack], tilt:bikeTilt, pitch:0, headLensMat, tailLightMat, headBeam, beamMat},
     mixamo, outfit,
@@ -701,9 +708,11 @@ export function createCharacter(T, player, root, scene, mixamoSystem = null){
 }
 
 // Cập nhật dáng đi, chạy, nhảy, tiếp đất, ngồi, đạp xe, xe đặc biệt, vật phẩm cầm tay & chớp mắt
-export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected, findSeat, getSurfaceY, nightAmt = 0, isNight = nightAmt > 0.25, avatarStyle = 'mixamo', mixamoSystem = null, T = null}){
+export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected, findSeat, getSurfaceY, nightAmt = 0, isNight = nightAmt > 0.25, avatarStyle = 'mixamo', mixamoSystem = null, specialFactory = null, T = null}){
   const {body, rig, torso, head, hairDynamic, hips, knees, arms, elbows, bike, label} = actor;
   const Three = T || actor._T;
+  if(actor.akRecoil > 0) actor.akRecoil = Math.max(0, actor.akRecoil - dt * 7.5);
+  if(actor.tankRecoil > 0) actor.tankRecoil = Math.max(0, actor.tankRecoil - dt * 2.4);
   const vehicle = p.vehicle ?? (p.bike ? 'bike' : null);
   const onBike = vehicle === 'bike' && !p.seated;
   const onLambo = vehicle === 'lambo' && !p.seated;
@@ -788,7 +797,7 @@ export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected
   if(onLambo){
     const color = p.lamboColor || 'yellow';
     if(!actor.vehicles.lambo){
-      actor.vehicles.lambo = getSpecialFactory(Three).createLamborghini(color);
+      actor.vehicles.lambo = getSpecialFactory(Three, specialFactory).createLamborghini(color);
       actor.lamboColor = color;
       body.add(actor.vehicles.lambo.group);
     } else if(actor.lamboColor !== color){
@@ -796,22 +805,27 @@ export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected
       actor.lamboColor = color;
     }
     actor.vehicles.lambo.group.visible = true;
+    actor.vehicles.lambo.setNitro?.(Boolean(p.nitro));
+    actor.vehicles.lambo.setHeadlights?.(p.headlights !== undefined ? p.headlights : null);
     actor.vehicles.lambo.update({
       speed: moving ? velocity : 0,
       steer: lamboSteer,
       dt, t, isNight
     });
   } else if(actor.vehicles.lambo){
+    actor.vehicles.lambo.setNitro?.(false);
     actor.vehicles.lambo.group.visible = false;
   }
 
   // Lazy-create & update Main Battle Tank
   if(onTank){
     if(!actor.vehicles.tank){
-      actor.vehicles.tank = getSpecialFactory(Three).createTank();
+      actor.vehicles.tank = getSpecialFactory(Three, specialFactory).createTank();
       body.add(actor.vehicles.tank.group);
     }
     actor.vehicles.tank.group.visible = true;
+    actor.vehicles.tank.setRecoil?.(Math.max(actor.tankRecoil || 0, p.tankRecoil ?? 0));
+    actor.vehicles.tank.setHeadlights?.(p.headlights !== undefined ? p.headlights : null);
     actor.vehicles.tank.update({
       speed: moving ? velocity : 0,
       turretYaw: p.turretYaw ?? 0,
@@ -998,12 +1012,13 @@ export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected
   const heldItem = (!inClosedVehicle && !(first && isMe) && (p.held === 'ak47' || p.held === 'lighter')) ? p.held : null;
   if(actor.props.ak47 && heldItem !== 'ak47') actor.props.ak47.group.visible = false;
   if(actor.props.lighter && heldItem !== 'lighter'){
-    actor.props.lighter.setActive(false);
+    actor.props.lighter.setLit?.(false);
+    actor.props.lighter.setActive?.(false);
     actor.props.lighter.group.visible = false;
   }
   if(heldItem){
     if(!actor.props[heldItem]){
-      const factory = getSpecialFactory(Three);
+      const factory = getSpecialFactory(Three, specialFactory);
       actor.props[heldItem] = heldItem === 'ak47' ? factory.createAK47() : factory.createLighter();
     }
     if(useMixamo && !actor.mixamoRightHand && actor.mixamo?.root){
@@ -1036,6 +1051,8 @@ export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected
         prop.group.position.set(0, -0.01, 0.02);
         prop.group.rotation.set(-(arms[0].rotation.x + elbows[0].rotation.x), -0.14, 0);
       }
+      prop.setRecoil?.(Math.max(actor.akRecoil || 0, p.recoil ?? 0));
+      prop.update?.(dt);
     } else {
       if(usingMixamoMount){
         actor.mixamoHandMount.quaternion.identity();
@@ -1045,8 +1062,10 @@ export function updateCharacter(actor, p, {isMe, first, dt, t, camera, projected
         prop.group.position.set(0, 0.0, 0.025);
         prop.group.rotation.set(-(arms[0].rotation.x + elbows[0].rotation.x), 0, 0);
       }
-      prop.setActive(true);
-      prop.update(t, isNight);
+      const lit = p.lighterLit !== false;
+      prop.setLit?.(lit);
+      prop.setActive?.(lit);
+      prop.update?.(t, isNight);
     }
   } else {
     actor.mixamoHandMount.visible = false;

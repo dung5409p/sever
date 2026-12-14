@@ -701,14 +701,27 @@ export function createPostFX(T, renderer, scene) {
     renderer.render(fsScene, fsCam);
   }
 
-  function render(camera) {
+  function render(camera, overlay = null) {
     if (disposed || !camera) return;
     const gl = renderer.getContext?.();
     if (gl && gl.isContextLost?.()) return;
 
+    const prevTarget = renderer.getRenderTarget();
+    const prevAutoClear = renderer.autoClear;
+    const prevShadowEnabled = renderer.shadowMap.enabled;
+
     if (!config.enabled || !isWebGL2) {
-      renderer.setRenderTarget(null);
+      renderer.setRenderTarget(prevTarget);
+      renderer.autoClear = true;
       renderer.render(scene, camera);
+      if (overlay && overlay.enabled && overlay.scene && overlay.camera) {
+        renderer.setRenderTarget(prevTarget);
+        renderer.autoClear = false;
+        renderer.clearDepth();
+        renderer.render(overlay.scene, overlay.camera);
+      }
+      renderer.shadowMap.enabled = prevShadowEnabled;
+      renderer.autoClear = prevAutoClear;
       return;
     }
 
@@ -718,10 +731,6 @@ export function createPostFX(T, renderer, scene) {
     if (tmpSize.x !== curW || tmpSize.y !== curH || !sceneRT) {
       allocateTargets(tmpSize.x, tmpSize.y);
     }
-
-    const prevTarget = renderer.getRenderTarget();
-    const prevAutoClear = renderer.autoClear;
-    const prevShadowEnabled = renderer.shadowMap.enabled;
 
     // 1. Render main 3D scene into color + depth target
     renderer.autoClear = true;
@@ -806,6 +815,13 @@ export function createPostFX(T, renderer, scene) {
     // 5. FXAA -> screen
     fxaaMat.uniforms.tInput.value = gradeRT.texture;
     drawPass(fxaaMat, prevTarget);
+
+    if (overlay && overlay.enabled && overlay.scene && overlay.camera) {
+      renderer.setRenderTarget(prevTarget);
+      renderer.autoClear = false;
+      renderer.clearDepth();
+      renderer.render(overlay.scene, overlay.camera);
+    }
 
     renderer.shadowMap.enabled = prevShadowEnabled;
     renderer.autoClear = prevAutoClear;
