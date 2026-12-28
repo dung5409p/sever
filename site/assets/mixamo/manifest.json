@@ -1,0 +1,57 @@
+{
+  "available": true,
+  "characters": {
+    "female": {
+      "url": "/assets/mixamo/female.fbx",
+      "size": 59319072,
+      "source": "Ch22_nonPBR.fbx"
+    },
+    "male": {
+      "url": "/assets/mixamo/male.fbx",
+      "size": 28338736,
+      "source": "Remy.fbx"
+    }
+  },
+  "animations": {
+    "meditate": {
+      "url": "/assets/mixamo/meditate.fbx",
+      "size": 441664,
+      "source": "Praying.fbx"
+    },
+    "dance": {
+      "url": "/assets/mixamo/dance.fbx",
+      "size": 1414560,
+      "source": "Hip Hop Dancing.fbx"
+    },
+    "wave": {
+      "url": "/assets/mixamo/wave.fbx",
+      "size": 304720,
+      "source": "Waving.fbx"
+    },
+    "sit": {
+      "url": "/assets/mixamo/sit.fbx",
+      "size": 533216,
+      "source": "Sitting Idle.fbx"
+    },
+    "jump": {
+      "url": "/assets/mixamo/jump.fbx",
+      "size": 556928,
+      "source": "Jump.fbx"
+    },
+    "run": {
+      "url": "/assets/mixamo/run.fbx",
+      "size": 343664,
+      "source": "Standard Run.fbx"
+    },
+    "walk": {
+      "url": "/assets/mixamo/walk.fbx",
+      "size": 400624,
+      "source": "Walking.fbx"
+    },
+    "idle": {
+      "url": "/assets/mixamo/idle.fbx",
+      "size": 1106768,
+      "source": "Breathing Idle.fbx"
+    }
+  }
+}

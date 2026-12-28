@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="vi">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#10203c">
+<title>Đang ngoại tuyến · THPT Nguyễn Trãi Online</title>
+<link rel="icon" href="/icon-192.png">
+<style>
+@font-face{font-family:"Be Vietnam Pro";font-weight:400 650;font-display:swap;src:url(/assets/fonts/be-vietnam-600.woff2) format("woff2")}
+@font-face{font-family:"Be Vietnam Pro";font-weight:651 1000;font-display:swap;src:url(/assets/fonts/be-vietnam-800.woff2) format("woff2")}
+*{box-sizing:border-box}
+body{
+  margin:0;min-height:100dvh;display:grid;place-items:center;isolation:isolate;overflow:hidden auto;
+  padding:max(20px,env(safe-area-inset-top)) 16px max(20px,env(safe-area-inset-bottom));
+  color:#dbe7f8;background:#0f1d36;font:500 1rem/1.55 "Be Vietnam Pro",Arial,system-ui,sans-serif
+}
+body::before,body::after{content:'';position:fixed;inset:0;z-index:-1}
+body::before{background:url(/assets/textures/loading_night.webp) 62% 60%/cover;animation:drift 40s ease-out both}
+body::after{background:radial-gradient(75% 65% at 50% 46%,#0a1730d9,#0a173066 72%),linear-gradient(#0a173099,transparent 40%,#0a1730cc)}
+main{width:min(430px,100%);text-align:center}
+.logo{display:block;width:min(178px,46vw);height:auto;margin:0 auto 22px;filter:drop-shadow(0 8px 18px #020817b3)}
+article{
+  position:relative;padding:34px 28px 26px;border:1px solid #a9c4ea70;border-top:4px solid #f4bd57;border-radius:24px;
+  background:radial-gradient(120% 70% at 50% 0,#33558be6,transparent 70%),linear-gradient(180deg,#1f345af2,#101d36f7 72%);
+  box-shadow:inset 0 3px #c22f2d,0 0 0 5px #0b162b4d,0 30px 90px #040a18c9
+}
+.signal{display:block;width:92px;margin:0 auto 14px;overflow:visible}
+.signal path{fill:none;stroke:#7f9fcf;stroke-width:7;stroke-linecap:round}
+.signal .wave{stroke:#ffd98f;animation:seek 2.4s ease-in-out infinite}
+.signal .wave:nth-of-type(2){animation-delay:.22s}.signal .wave:nth-of-type(3){animation-delay:.44s}
+.signal circle{fill:#ffd98f}
+.signal .cut{stroke:#ef5a4d;stroke-width:8}
+.signal .gap{stroke:#22396a;stroke-width:18}
+h1{margin:0 0 8px;color:#fff;font-size:clamp(1.5rem,6vw,1.95rem);font-weight:850;line-height:1.2;letter-spacing:-.02em}
+p{margin:0;text-wrap:balance}
+a{
+  display:grid;place-items:center;min-height:52px;margin:22px 0 14px;border:1px solid #fff1c9;border-radius:14px;color:#2c2140;
+  background:linear-gradient(180deg,#ffe9b2,#efbf62);box-shadow:inset 0 1px #fffbe8,0 3px 0 #a06d28,0 10px 22px #060f1e66;font-weight:800;text-decoration:none
+}
+a:hover{background:linear-gradient(180deg,#fff3d0,#f8ce7a)}
+a:active{transform:translateY(3px);box-shadow:inset 0 1px #fffbe8,0 4px 10px #060f1e66}
+a:focus-visible{outline:3px solid #ffe59f;outline-offset:3px}
+small{color:#a9c0df;font-size:.84rem;font-weight:600}
+@keyframes drift{from{transform:scale(1.02)}to{transform:scale(1.14)}}
+@keyframes seek{0%,100%{opacity:.25}45%{opacity:1}}
+@media(max-height:560px){.logo{width:104px;margin-bottom:12px}article{padding:20px 24px 16px}.signal{width:64px;margin-bottom:6px}a{min-height:46px;margin:14px 0 9px}}
+@media(prefers-reduced-motion:reduce){body::before,.signal .wave{animation:none}}
+</style>
+<main>
+  <img class="logo" src="/school-logo.svg" width="1064" height="868" alt="THPT Nguyễn Trãi">
+  <article>
+    <svg class="signal" viewBox="0 0 100 82" aria-hidden="true"><path class="wave" d="M36 50a20 20 0 0 1 28 0"/><path class="wave" d="M22 36a40 40 0 0 1 56 0"/><path class="wave" d="M8 22a60 60 0 0 1 84 0"/><circle cx="50" cy="66" r="7"/><path class="gap" d="M20 76 80 8"/><path class="cut" d="M20 76 80 8"/></svg>
+    <h1>Mất kết nối mạng</h1>
+    <p>Kết nối lại mạng để đăng nhập, vào trường và chơi cùng bạn bè.</p>
+    <a href="/">Thử lại</a>
+    <small>Có mạng trở lại, trang sẽ tự mở.</small>
+  </article>
+</main>
+<script>addEventListener('online',()=>location.replace(location.pathname==='/offline.html'?'/':location.href));</script>
+</html>

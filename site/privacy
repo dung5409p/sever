@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="vi">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Quyền riêng tư · THPT Nguyễn Trãi Online</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/campus-ui.css">
+<body class="management-page"><section class="management-entry">
+<h1>Quyền riêng tư trong game</h1>
+<p>Game dùng Google để đăng nhập và xác minh quyền quản trị. Game lưu mã tài khoản Google và giá trị đối chiếu email để đối chiếu quyền quản trị. Game không nhận mật khẩu Google.</p>
+<p>Tên hiển thị, nhân vật và vị trí trong map được chia sẻ với người đang chơi. Chế độ học sinh hiển thị thêm lớp và khóa. Chat chung hiển thị cho người chơi. Confession cần qua duyệt trước khi hiện trên bảng.</p>
+<p>ID kết bạn được gắn với tài khoản game. Người có ID hoặc gặp bạn trong game có thể xem phần giới thiệu và trang trí hồ sơ. Bạn có thể đổi hoặc gỡ ảnh đại diện bất cứ lúc nào. Ảnh đại diện, ảnh bìa và ảnh đăng trên trang cá nhân hiển thị với người chơi đã đăng nhập, kể cả người chưa kết bạn. Bạn có thể đổi hoặc gỡ ảnh bìa và xóa ảnh đã đăng.</p>
+<p>Trình duyệt lưu một bản tên, lớp, khóa, biệt danh khách và thiết lập nhân vật cho từng tài khoản để tự điền lại khi cần. Bạn có thể xóa bản này bằng cách xóa dữ liệu trang web trong trình duyệt.</p>
+<p>Server lưu hồ sơ, tin nhắn và phiên đăng nhập để vận hành game. Bạn có thể dùng biệt danh và đăng xuất để kết thúc phiên của mình. Tránh gửi thông tin cá nhân trong chat hoặc confession.</p>
+<a href="/">Về trang vào game</a>
+</section><script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a6818dfcb8fe9fb5',t:'MTc5Njk2MTMzNQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a6818dfcb8fe9fb5',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+</html>

@@ -1,0 +1,6 @@
+{$DOMAIN:localhost} {
+	reverse_proxy app:8080 {
+		# Tắt buffer để SSE (/api/live-positions) truyền realtime ngay lập tức
+		flush_interval -1
+	}
+}

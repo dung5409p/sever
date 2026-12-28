@@ -1,0 +1,15 @@
+{
+  "name": "thptnguyentrai-online",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "THPT Nguyễn Trãi Online – backend Node + SQLite (chat, nhiều người chơi, lưu vị trí)",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server/index.js",
+    "dev": "node --watch --disable-warning=ExperimentalWarning server/index.js",
+    "test": "node --disable-warning=ExperimentalWarning test/smoke.js"
+  }
+}
